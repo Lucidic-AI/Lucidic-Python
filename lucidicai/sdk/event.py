@@ -174,15 +174,20 @@ def _prepare_event_request(
 
 
 def _get_event_client():
-    """Get the registered client that sends module-level events.
+    """Get the client that sends module-level events.
 
     Returns:
-        The first registered client with an event resource, or None.
+        The client bound to the current context if it is still registered,
+        else the first registered client with an event resource, or None.
     """
     try:
         from .shutdown_manager import get_shutdown_manager
         manager = get_shutdown_manager()
+        bound = get_active_client()
         with manager._client_lock:
+            # a session's events go through the client that owns the session
+            if bound is not None and manager._clients.get(getattr(bound, '_client_id', None)) is bound:
+                return bound
             for client in manager._clients.values():
                 if hasattr(client, '_resources') and 'events' in client._resources:
                     return client
@@ -202,15 +207,8 @@ def _get_event_resource():
 
 
 def _get_event_config():
-    """Get the config for a module-level event.
-
-    Uses the client bound to the current context, else the registered client
-    that sends the event (a worker thread has no bound client). The global
-    config is read only when there is no client: it is built from the
-    environment alone, so it misses settings passed to ``LucidicAI(...)`` and
-    raises under LUCIDIC_REQUIRE_BASE_URL when the base URL was given in code.
-    """
-    client = get_active_client() or _get_event_client()
+    """Config of the client that sends the event; the env-only global config only with no client."""
+    client = _get_event_client()
     if client is not None:
         return client.config
     return get_config()
@@ -447,7 +445,7 @@ def emit_event(
         Event ID (client-generated or provided UUID) - returned immediately
     """
     from ..sdk.init import get_session_id
-    from .context import current_session_id
+    from .context import current_client, current_session_id
     from .shutdown_manager import get_shutdown_manager
     
     # Pre-generate event ID for instant return
@@ -508,7 +506,11 @@ def emit_event(
     # Try to create and start thread - fall back to sync if it fails
     try:
         # Normal path: Run async function in background thread
+        captured_client = get_active_client()
+
         def _run():
+            # a new thread starts with an empty context, so bind the caller's client
+            current_client.set(captured_client)
             try:
                 # Create new event loop for this thread
                 loop = asyncio.new_event_loop()

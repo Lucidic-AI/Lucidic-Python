@@ -308,18 +308,19 @@ _SETUPS = {
 }
 
 
+@pytest.fixture
+def registry(monkeypatch):
+    # Start with no client registered or bound, so only this test's clients count.
+    manager = ShutdownManager()
+    monkeypatch.setattr(manager, "_clients", {})
+    tokens = (current_client.set(None), current_session_id.set(None))
+    yield manager._clients
+    current_session_id.reset(tokens[1])
+    current_client.reset(tokens[0])
+
+
 class TestModuleLevelEvents:
     """create_event / acreate_event / emit_event use the client's settings, not a config rebuilt from env."""
-
-    @pytest.fixture
-    def registry(self, monkeypatch):
-        # Start with no client registered or bound, so only this test's client counts.
-        manager = ShutdownManager()
-        monkeypatch.setattr(manager, "_clients", {})
-        tokens = (current_client.set(None), current_session_id.set(None))
-        yield manager._clients
-        current_session_id.reset(tokens[1])
-        current_client.reset(tokens[0])
 
     @pytest.fixture
     def backend(self):
@@ -384,3 +385,88 @@ class TestModuleLevelEvents:
         monkeypatch.setattr(sdk_event, "get_config", lambda: reads.append(1) or SimpleNamespace(blob_threshold=65536))
         sdk_event.create_event(type="generic", session_id=_SESSION, details="nowhere to send")
         assert reads == [1]
+
+
+_URL_A = "https://a.byoc.test/api"
+_URL_B = "https://b.byoc.test/api"
+_SESSION_A = "5e55a0b1-0000-4000-8000-00000000000a"
+_SESSION_B = "5e55a0b1-0000-4000-8000-00000000000b"
+_BLOB_URLS = {_URL_A: "https://blob.a.test/put", _URL_B: "https://blob.b.test/put", _SAAS_US: "https://blob.saas.test/put"}
+# Over the second client's blob threshold (2048), under the default one.
+_MEDIUM = "x" * 4096
+# (env, first client kwargs, second client kwargs); the second client owns the session.
+_TWO_CLIENTS = {
+    "env_flag": ({"LUCIDIC_REQUIRE_BASE_URL": "true"}, {"base_url": _URL_A}, {"base_url": _URL_B}),
+    "no_flag": ({}, {"base_url": _URL_A}, {"base_url": _URL_B}),
+    "kwarg_flag_on_second_only": ({}, {}, {"base_url": _URL_B, "require_base_url": True}),
+}
+
+
+class TestEventsUseTheSessionsClient:
+    """With two clients, module-level events in the second client's session go through that client.
+
+    The first registered client is never the session's client here, so a lookup that ignores
+    the bound client sends to the wrong URL, with the wrong key and blob threshold.
+    """
+
+    @pytest.fixture
+    def backends(self, registry):
+        # Anything outside these URLs is unmocked, so respx fails the request.
+        with respx.mock(assert_all_called=False) as router:
+            for url, session in ((_URL_A, _SESSION_A), (_URL_B, _SESSION_B), (_SAAS_US, _SESSION_A)):
+                router.post(f"{url}/initsession").mock(return_value=httpx.Response(201, json={"session_id": session}))
+                router.post(f"{url}/events").mock(return_value=httpx.Response(201, json={"blob_url": _BLOB_URLS[url]}))
+                router.put(_BLOB_URLS[url]).mock(return_value=httpx.Response(200))
+            yield router
+
+    @pytest.fixture(params=list(_TWO_CLIENTS), ids=list(_TWO_CLIENTS))
+    def second(self, request, monkeypatch, backends):
+        env, first_kwargs, second_kwargs = _TWO_CLIENTS[request.param]
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        first = LucidicAI(api_key="key-a", agent_id="agent-a", **first_kwargs)
+        second = LucidicAI(api_key="key-b", agent_id="agent-b", blob_threshold=2048, **second_kwargs)
+        yield second
+        second.close()
+        first.close()
+
+    @staticmethod
+    def _assert_sent_by_second(router):
+        events, blob_hosts = [], []
+        for call in router.calls:
+            request = call.request
+            if request.method == "PUT":
+                blob_hosts.append(request.url.host)
+            elif request.url.path.endswith("/events"):
+                body = json.loads(request.content)
+                events.append((request.url.host, request.headers["authorization"], body["session_id"], body["needs_blob"]))
+        assert events == [("b.byoc.test", "Api-Key key-b", _SESSION_B, True)]
+        assert blob_hosts == ["blob.b.test"]
+
+    def test_create_event_goes_through_the_sessions_client(self, second, backends):
+        with second.sessions.create(session_name="s", auto_end=False):
+            sdk_event.create_event(type="generic", details=_MEDIUM)
+        self._assert_sent_by_second(backends)
+
+    def test_acreate_event_goes_through_the_sessions_client(self, second, backends):
+        with second.sessions.create(session_name="s", auto_end=False):
+            asyncio.run(sdk_event.acreate_event(type="generic", details=_MEDIUM))
+        self._assert_sent_by_second(backends)
+
+    def test_emit_event_goes_through_the_sessions_client(self, second, backends):
+        # The worker thread starts with an empty context, so the client has to be handed over.
+        with second.sessions.create(session_name="s", auto_end=False):
+            sdk_event.emit_event(type="generic", details=_MEDIUM)
+        sdk_event.flush(timeout=5)
+        self._assert_sent_by_second(backends)
+
+    def test_uncaught_exception_event_goes_through_the_sessions_client(self, second, backends, monkeypatch):
+        manager = ShutdownManager()
+        monkeypatch.setattr(manager, "_handle_shutdown", lambda trigger: None)
+        monkeypatch.setattr(manager, "_previous_excepthook", lambda *args: None)
+        with second.sessions.create(session_name="s", auto_end=False):
+            try:
+                raise RuntimeError(_MEDIUM)
+            except RuntimeError as exc:
+                manager._exception_handler(type(exc), exc, exc.__traceback__)
+        self._assert_sent_by_second(backends)
