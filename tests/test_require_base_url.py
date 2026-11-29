@@ -89,7 +89,7 @@ def _registered_clients():
 
 
 class TestFlagSetNoURL:
-    """Ticket case 1: flag set and no URL, init raises (production too)."""
+    """Flag set and no URL: init raises (production too)."""
 
     def test_env_flag_raises(self, flag, built):
         before = _registered_clients()
@@ -152,7 +152,7 @@ class TestFlagSetNoURL:
 
 
 class TestFlagSetWithURL:
-    """Ticket case 2: flag set and a URL given, the SDK uses that URL."""
+    """Flag set and a URL given: the SDK uses that URL."""
 
     @respx.mock
     def test_env_url_is_used(self, flag, monkeypatch, built):
@@ -225,7 +225,7 @@ class TestRegionRejected:
 
 
 class TestFlagUnset:
-    """Ticket case 3: flag unset, behaviour is unchanged."""
+    """Flag unset: behaviour is unchanged."""
 
     def test_default_is_saas_us(self):
         net = NetworkConfig.from_env()
