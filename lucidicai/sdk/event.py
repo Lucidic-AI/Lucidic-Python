@@ -196,19 +196,13 @@ def _get_event_client():
     return None
 
 
-def _get_event_resource():
-    """Get an event resource from a registered client.
-
-    Returns:
-        Event resource or None if no client is available.
-    """
-    client = _get_event_client()
+def _get_event_resource(client):
+    """The client's event resource; None with no client."""
     return client._resources['events'] if client is not None else None
 
 
-def _get_event_config():
-    """Config of the client that sends the event; None with no client, as nothing is sent then."""
-    client = _get_event_client()
+def _get_event_config(client):
+    """The client's config; None with no client, as nothing is sent then."""
     return client.config if client is not None else None
 
 
@@ -229,8 +223,9 @@ def create_event(
     Returns:
         Event ID (client-generated or provided UUID)
     """
-    config = _get_event_config()
-    blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
+    # one lookup per event, so the blob threshold and the sender come from the same client
+    client = _get_event_client()
+    blob_threshold = getattr(_get_event_config(client), 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
         type, event_id, session_id, blob_threshold, **kwargs
@@ -242,8 +237,7 @@ def create_event(
 
     client_event_id = send_body.get('client_event_id', str(uuid.uuid4()))
 
-    # Get event resource from client registry
-    event_resource = _get_event_resource()
+    event_resource = _get_event_resource(client)
     if not event_resource:
         warning("[Event] No event resource available (no client registered), event not sent")
         return client_event_id
@@ -291,8 +285,9 @@ async def acreate_event(
         debug(f"[Event] Python is finalizing in acreate_event, falling back to sync")
         return create_event(type, event_id, session_id, **kwargs)
 
-    config = _get_event_config()
-    blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
+    # one lookup per event, so the blob threshold and the sender come from the same client
+    client = _get_event_client()
+    blob_threshold = getattr(_get_event_config(client), 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
         type, event_id, session_id, blob_threshold, **kwargs
@@ -304,8 +299,7 @@ async def acreate_event(
 
     client_event_id = send_body.get('client_event_id', str(uuid.uuid4()))
 
-    # Get event resource from client registry
-    event_resource = _get_event_resource()
+    event_resource = _get_event_resource(client)
     if not event_resource:
         warning("[Event] No event resource available (no client registered), event not sent")
         return client_event_id

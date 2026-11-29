@@ -499,6 +499,20 @@ class TestEventsUseTheSessionsClient(_TwoClients):
             uncaught(_MEDIUM)
         self._assert_sent_by_second(backends)
 
+    def test_config_and_sender_stay_one_client_if_it_closes_in_between(self, second, backends, monkeypatch):
+        # The client is looked up once per event, so closing it after its config is read cannot switch the sender.
+        config_of = sdk_event._get_event_config
+
+        def config_then_close(*client):
+            config = config_of(*client)
+            second.close()
+            return config
+
+        monkeypatch.setattr(sdk_event, "_get_event_config", config_then_close)
+        with second.sessions.create(session_name="s", auto_end=False):
+            sdk_event.create_event(type="generic", details=_MEDIUM)
+        self._assert_sent_by_second(backends)
+
 
 class TestClosedClientDoesNotLendItsSession(_TwoClients):
     """After the session's client closes, its events are dropped, never sent by the first client.
