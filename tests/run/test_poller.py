@@ -426,7 +426,7 @@ def test_poll_needs_the_main_thread():
     assert errors and "main thread" in str(errors[0].value)
 
 
-def test_per_agent_clients_copy_the_passed_clients_settings(claim, backend, closed):
+def test_per_agent_clients_copy_the_passed_clients_settings(claim, backend, closed, restore_telemetry):
     passed = LucidicAI(api_key="test-key", agent_id=AGENT_ID, production=False, providers=["openai"],
                        eval_flush_timeout=1.5, auto_end=False)
     events = backend.post("/events").mock(return_value=httpx.Response(201, json={"event_id": "ev1"}))
