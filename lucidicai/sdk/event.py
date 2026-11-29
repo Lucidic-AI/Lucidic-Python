@@ -12,8 +12,7 @@ from weakref import WeakSet
 import traceback
 import httpx
 
-from .context import current_parent_event_id
-from ..core.config import get_config
+from .context import current_parent_event_id, get_active_client
 from .event_builder import EventBuilder
 from ..utils.logger import debug, warning, error, truncate_id
 
@@ -173,23 +172,69 @@ def _prepare_event_request(
     return send_body, needs_blob, payload if needs_blob else None
 
 
-def _get_event_resource():
-    """Get an event resource from a registered client.
+def _has_session(client, session_id: str) -> bool:
+    """Whether the client tracks the session (a client drops a session once it ends)."""
+    lock = getattr(client, '_session_lock', None)
+    if lock is None:
+        return False
+    with lock:
+        return session_id in client._sessions
+
+
+def _get_event_client(session_id: Optional[str] = None):
+    """Get the client that sends a module-level event.
 
     Returns:
-        Event resource or None if no client is available.
+        The registered client that tracks ``session_id`` (the bound one if several do),
+        else the client bound to the current context while it is registered (None once
+        it is closed), else the first registered client with an event resource.
+        None if there is no such client.
     """
     try:
         from .shutdown_manager import get_shutdown_manager
         manager = get_shutdown_manager()
+        bound = get_active_client()
         with manager._client_lock:
-            # Return first available client's event resource
-            for client in manager._clients.values():
-                if hasattr(client, '_resources') and 'events' in client._resources:
-                    return client._resources['events']
+            bound_registered = (bound is not None
+                                and manager._clients.get(getattr(bound, '_client_id', None)) is bound)
+            clients = [c for c in manager._clients.values()
+                       if hasattr(c, '_resources') and 'events' in c._resources]
+        # An open session names its client, even when another client is bound: an explicit
+        # session_id can belong to any of them. Checked outside the registry lock, so the
+        # two locks never nest.
+        if session_id:
+            if bound_registered and _has_session(bound, session_id):
+                return bound
+            for client in clients:
+                if client is not bound and _has_session(client, session_id):
+                    return client
+        if bound is not None:
+            # a closed client's session must not leave through another client
+            return bound if bound_registered else None
+        # Nothing bound (e.g. a new thread) and no client tracks the session (ended or
+        # unknown): the first registered client, as before.
+        return clients[0] if clients else None
     except Exception as e:
-        debug(f"[Event] Failed to get event resource from client registry: {e}")
+        debug(f"[Event] Failed to get a client from the registry: {e}")
     return None
+
+
+def _get_event_resource(client):
+    """The client's event resource; None with no client."""
+    return client._resources['events'] if client is not None else None
+
+
+def _get_event_config(client):
+    """The client's config; None with no client, as nothing is sent then."""
+    return client.config if client is not None else None
+
+
+def _resolve_event_client(session_id: Optional[str]):
+    """The event's session id (given or from the context) and the one client that sends it."""
+    from ..sdk.init import get_session_id
+
+    session_id = session_id or get_session_id()
+    return session_id, _get_event_client(session_id)
 
 
 def create_event(
@@ -209,8 +254,9 @@ def create_event(
     Returns:
         Event ID (client-generated or provided UUID)
     """
-    config = get_config()
-    blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
+    # one lookup per event, so the blob threshold and the sender come from the same client
+    session_id, client = _resolve_event_client(session_id)
+    blob_threshold = getattr(_get_event_config(client), 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
         type, event_id, session_id, blob_threshold, **kwargs
@@ -222,8 +268,7 @@ def create_event(
 
     client_event_id = send_body.get('client_event_id', str(uuid.uuid4()))
 
-    # Get event resource from client registry
-    event_resource = _get_event_resource()
+    event_resource = _get_event_resource(client)
     if not event_resource:
         warning("[Event] No event resource available (no client registered), event not sent")
         return client_event_id
@@ -271,8 +316,9 @@ async def acreate_event(
         debug(f"[Event] Python is finalizing in acreate_event, falling back to sync")
         return create_event(type, event_id, session_id, **kwargs)
 
-    config = get_config()
-    blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
+    # one lookup per event, so the blob threshold and the sender come from the same client
+    session_id, client = _resolve_event_client(session_id)
+    blob_threshold = getattr(_get_event_config(client), 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
         type, event_id, session_id, blob_threshold, **kwargs
@@ -284,8 +330,7 @@ async def acreate_event(
 
     client_event_id = send_body.get('client_event_id', str(uuid.uuid4()))
 
-    # Get event resource from client registry
-    event_resource = _get_event_resource()
+    event_resource = _get_event_resource(client)
     if not event_resource:
         warning("[Event] No event resource available (no client registered), event not sent")
         return client_event_id
@@ -423,7 +468,7 @@ def emit_event(
         Event ID (client-generated or provided UUID) - returned immediately
     """
     from ..sdk.init import get_session_id
-    from .context import current_session_id
+    from .context import current_client, current_session_id
     from .shutdown_manager import get_shutdown_manager
     
     # Pre-generate event ID for instant return
@@ -484,7 +529,11 @@ def emit_event(
     # Try to create and start thread - fall back to sync if it fails
     try:
         # Normal path: Run async function in background thread
+        captured_client = get_active_client()
+
         def _run():
+            # a new thread starts with an empty context, so bind the caller's client
+            current_client.set(captured_client)
             try:
                 # Create new event loop for this thread
                 loop = asyncio.new_event_loop()

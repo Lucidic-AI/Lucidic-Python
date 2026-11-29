@@ -93,7 +93,7 @@ from .run import Run, RunIds, RunTools, load
 from .runner import MemoryDedupe, Runner, poll, serve
 
 # Version
-__version__ = "4.1.0"
+__version__ = "4.1.1"
 
 # All exports
 __all__ = [

@@ -36,8 +36,8 @@ def blob_env(monkeypatch):
         await asyncio.sleep(0.05)
         uploads.append((url, json.loads(gzip.decompress(data))))
 
-    monkeypatch.setattr(event, "_get_event_resource", lambda: events)
-    monkeypatch.setattr(event, "get_config", lambda: SimpleNamespace(blob_threshold=65536))
+    monkeypatch.setattr(event, "_get_event_resource", lambda client: events)
+    monkeypatch.setattr(event, "_get_event_config", lambda client: SimpleNamespace(blob_threshold=65536))
     monkeypatch.setattr(event, "_upload_blob_async", slow_upload)
     return SimpleNamespace(events=events, uploads=uploads)
 
