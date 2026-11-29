@@ -5,10 +5,13 @@ prompts and outputs to https://backend.lucidic.ai/api. With the flag on, a missi
 base URL or any region raises from ``NetworkConfig.from_env``, which the client,
 ``get_config()`` and the legacy modules all go through. The raise must survive
 production mode and error suppression, before any ``HttpClient`` is built. Flag
-off, nothing changes. No test here touches the network: the one request is
-mocked with respx.
+off, nothing changes. No test here touches the network: requests are mocked
+with respx.
 """
+import asyncio
+import json
 import logging
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -26,6 +29,8 @@ from lucidicai.core.config import (
     get_config,
     reset_config,
 )
+from lucidicai.sdk import event as sdk_event
+from lucidicai.sdk.context import current_client, current_session_id
 from lucidicai.sdk.shutdown_manager import ShutdownManager
 
 _BYOC_URL = "https://lucidic.byoc.test/api"
@@ -292,3 +297,90 @@ class TestEnvParsing:
         monkeypatch.setenv("LUCIDIC_REQUIRE_BASE_URL", value)
         with pytest.raises(ValueError, match="must be true or false"):
             NetworkConfig.from_env()
+
+
+_SESSION = "5e55a0b1-0000-4000-8000-00000000cafe"
+_SETUPS = {
+    "env_flag_code_url": ({"LUCIDIC_REQUIRE_BASE_URL": "true"}, {"base_url": _BYOC_URL}),
+    "kwarg_flag_code_url": ({}, {"base_url": _BYOC_URL, "require_base_url": True}),
+    "env_flag_env_url": ({"LUCIDIC_REQUIRE_BASE_URL": "true", "LUCIDIC_BASE_URL": _BYOC_URL}, {}),
+    "no_flag_code_url": ({}, {"base_url": _BYOC_URL}),
+}
+
+
+class TestModuleLevelEvents:
+    """create_event / acreate_event / emit_event use the client's settings, not a config rebuilt from env."""
+
+    @pytest.fixture
+    def registry(self, monkeypatch):
+        # Start with no client registered or bound, so only this test's client counts.
+        manager = ShutdownManager()
+        monkeypatch.setattr(manager, "_clients", {})
+        tokens = (current_client.set(None), current_session_id.set(None))
+        yield manager._clients
+        current_session_id.reset(tokens[1])
+        current_client.reset(tokens[0])
+
+    @pytest.fixture
+    def backend(self):
+        # Anything outside the client's URL is unmocked, so respx fails the request.
+        with respx.mock(base_url=_BYOC_URL, assert_all_called=False) as router:
+            router.post("/initsession").mock(return_value=httpx.Response(201, json={"session_id": _SESSION}))
+            router.post("/events", name="events").mock(return_value=httpx.Response(201, json={}))
+            yield router
+
+    @pytest.fixture(params=list(_SETUPS), ids=list(_SETUPS))
+    def client(self, request, monkeypatch, registry, backend):
+        env, kwargs = _SETUPS[request.param]
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        client = _client(agent_id="agent-1", **kwargs)
+        assert client.config.network.base_url == _BYOC_URL
+        yield client
+        client.close()
+
+    @staticmethod
+    def _sent(backend):
+        return [json.loads(call.request.content) for call in backend["events"].calls]
+
+    def test_create_event_in_a_session_reaches_the_clients_url(self, client, backend):
+        with client.sessions.create(session_name="s", auto_end=False):
+            sdk_event.create_event(type="generic", details="sync")
+        [body] = self._sent(backend)
+        assert body["session_id"] == _SESSION
+        assert body["payload"]["details"] == "sync"
+
+    def test_acreate_event_in_a_session_reaches_the_clients_url(self, client, backend):
+        with client.sessions.create(session_name="s", auto_end=False):
+            asyncio.run(sdk_event.acreate_event(type="generic", details="async"))
+        [body] = self._sent(backend)
+        assert body["session_id"] == _SESSION
+        assert body["payload"]["details"] == "async"
+
+    def test_emit_event_from_its_worker_thread_reaches_the_clients_url(self, client, backend):
+        # The worker thread has no client bound, so this covers the registered-client lookup.
+        with client.sessions.create(session_name="s", auto_end=False):
+            sdk_event.emit_event(type="generic", details="background")
+        sdk_event.flush(timeout=5)
+        [body] = self._sent(backend)
+        assert body["session_id"] == _SESSION
+        assert body["payload"]["details"] == "background"
+
+    @respx.mock
+    def test_blob_threshold_comes_from_the_client(self, registry):
+        events = respx.post(f"{_BYOC_URL}/events").mock(
+            return_value=httpx.Response(201, json={"blob_url": "https://blob.byoc.test/put"}))
+        upload = respx.put("https://blob.byoc.test/put").mock(return_value=httpx.Response(200))
+        client = _client(agent_id="agent-1", base_url=_BYOC_URL, blob_threshold=2048)
+        try:
+            sdk_event.create_event(type="generic", session_id=_SESSION, details="x" * 4096)
+        finally:
+            client.close()
+        assert json.loads(events.calls.last.request.content)["needs_blob"] is True
+        assert upload.called
+
+    def test_without_a_client_the_global_config_is_used(self, registry, monkeypatch):
+        reads = []
+        monkeypatch.setattr(sdk_event, "get_config", lambda: reads.append(1) or SimpleNamespace(blob_threshold=65536))
+        sdk_event.create_event(type="generic", session_id=_SESSION, details="nowhere to send")
+        assert reads == [1]

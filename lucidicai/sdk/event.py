@@ -12,7 +12,7 @@ from weakref import WeakSet
 import traceback
 import httpx
 
-from .context import current_parent_event_id
+from .context import current_parent_event_id, get_active_client
 from ..core.config import get_config
 from .event_builder import EventBuilder
 from ..utils.logger import debug, warning, error, truncate_id
@@ -173,23 +173,47 @@ def _prepare_event_request(
     return send_body, needs_blob, payload if needs_blob else None
 
 
+def _get_event_client():
+    """Get the registered client that sends module-level events.
+
+    Returns:
+        The first registered client with an event resource, or None.
+    """
+    try:
+        from .shutdown_manager import get_shutdown_manager
+        manager = get_shutdown_manager()
+        with manager._client_lock:
+            for client in manager._clients.values():
+                if hasattr(client, '_resources') and 'events' in client._resources:
+                    return client
+    except Exception as e:
+        debug(f"[Event] Failed to get event resource from client registry: {e}")
+    return None
+
+
 def _get_event_resource():
     """Get an event resource from a registered client.
 
     Returns:
         Event resource or None if no client is available.
     """
-    try:
-        from .shutdown_manager import get_shutdown_manager
-        manager = get_shutdown_manager()
-        with manager._client_lock:
-            # Return first available client's event resource
-            for client in manager._clients.values():
-                if hasattr(client, '_resources') and 'events' in client._resources:
-                    return client._resources['events']
-    except Exception as e:
-        debug(f"[Event] Failed to get event resource from client registry: {e}")
-    return None
+    client = _get_event_client()
+    return client._resources['events'] if client is not None else None
+
+
+def _get_event_config():
+    """Get the config for a module-level event.
+
+    Uses the client bound to the current context, else the registered client
+    that sends the event (a worker thread has no bound client). The global
+    config is read only when there is no client: it is built from the
+    environment alone, so it misses settings passed to ``LucidicAI(...)`` and
+    raises under LUCIDIC_REQUIRE_BASE_URL when the base URL was given in code.
+    """
+    client = get_active_client() or _get_event_client()
+    if client is not None:
+        return client.config
+    return get_config()
 
 
 def create_event(
@@ -209,7 +233,7 @@ def create_event(
     Returns:
         Event ID (client-generated or provided UUID)
     """
-    config = get_config()
+    config = _get_event_config()
     blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
@@ -271,7 +295,7 @@ async def acreate_event(
         debug(f"[Event] Python is finalizing in acreate_event, falling back to sync")
         return create_event(type, event_id, session_id, **kwargs)
 
-    config = get_config()
+    config = _get_event_config()
     blob_threshold = getattr(config, 'blob_threshold', DEFAULT_BLOB_THRESHOLD)
 
     send_body, needs_blob, original_payload = _prepare_event_request(
