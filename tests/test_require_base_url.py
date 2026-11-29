@@ -423,15 +423,19 @@ class _TwoClients:
             yield router
 
     @pytest.fixture(params=list(_TWO_CLIENTS), ids=list(_TWO_CLIENTS))
-    def second(self, request, monkeypatch, backends):
+    def clients(self, request, monkeypatch, backends):
         env, first_kwargs, second_kwargs = _TWO_CLIENTS[request.param]
         for name, value in env.items():
             monkeypatch.setenv(name, value)
         first = LucidicAI(api_key="key-a", agent_id="agent-a", **first_kwargs)
         second = LucidicAI(api_key="key-b", agent_id="agent-b", blob_threshold=2048, **second_kwargs)
-        yield second
+        yield first, second
         second.close()
         first.close()
+
+    @pytest.fixture
+    def second(self, clients):
+        return clients[1]
 
     @pytest.fixture
     def uncaught(self, monkeypatch):
@@ -467,6 +471,13 @@ class _TwoClients:
         blob_hosts = [call.request.url.host for call in router.calls if call.request.method == "PUT"]
         assert cls._events(router) == [("b.byoc.test", "Api-Key key-b", _SESSION_B, True)]
         assert blob_hosts == ["blob.b.test"]
+
+    @classmethod
+    def _assert_sent_by_first(cls, router, first):
+        # The first client keeps the default blob threshold, so the medium payload goes inline.
+        host = httpx.URL(first.config.network.base_url).host
+        assert cls._events(router) == [(host, "Api-Key key-a", _SESSION_A, False)]
+        assert [call.request.url.host for call in router.calls if call.request.method == "PUT"] == []
 
     @classmethod
     def _assert_dropped(cls, router, logged):
@@ -563,3 +574,38 @@ class TestClosedClientDoesNotLendItsSession(_TwoClients):
             closed.set()
         sdk_event.flush(timeout=5)
         self._assert_dropped(backends, logged)
+
+
+def _emit_and_flush(**kwargs):
+    sdk_event.emit_event(**kwargs)
+    sdk_event.flush(timeout=5)
+
+
+_SENDERS = {
+    "create_event": sdk_event.create_event,
+    "acreate_event": lambda **kwargs: asyncio.run(sdk_event.acreate_event(**kwargs)),
+    "emit_event": _emit_and_flush,
+}
+
+
+@pytest.mark.parametrize("send", list(_SENDERS.values()), ids=list(_SENDERS))
+class TestExplicitSessionIdGoesToItsClient(_TwoClients):
+    """An event for another client's open session goes through that client, not the bound one.
+
+    A session created without ``with`` stays bound, so after one session on each client the
+    last one's client is bound while the other session's id can still be passed explicitly.
+    """
+
+    def test_second_clients_session_while_the_first_is_bound(self, clients, backends, send):
+        first, second = clients
+        session = second.sessions.create(session_name="b", auto_end=False)
+        first.sessions.create(session_name="a", auto_end=False)
+        send(type="generic", session_id=session.session_id, details=_MEDIUM)
+        self._assert_sent_by_second(backends)
+
+    def test_first_clients_session_while_the_second_is_bound(self, clients, backends, send):
+        first, second = clients
+        session = first.sessions.create(session_name="a", auto_end=False)
+        second.sessions.create(session_name="b", auto_end=False)
+        send(type="generic", session_id=session.session_id, details=_MEDIUM)
+        self._assert_sent_by_first(backends, first)

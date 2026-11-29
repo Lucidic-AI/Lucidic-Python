@@ -185,9 +185,9 @@ def _get_event_client(session_id: Optional[str] = None):
     """Get the client that sends a module-level event.
 
     Returns:
-        The client bound to the current context while it is registered (None once it
-        is closed). With no client bound: the registered client that tracks
-        ``session_id``, else the first registered client with an event resource.
+        The registered client that tracks ``session_id`` (the bound one if several do),
+        else the client bound to the current context while it is registered (None once
+        it is closed), else the first registered client with an event resource.
         None if there is no such client.
     """
     try:
@@ -195,18 +195,24 @@ def _get_event_client(session_id: Optional[str] = None):
         manager = get_shutdown_manager()
         bound = get_active_client()
         with manager._client_lock:
-            if bound is not None:
-                # a closed client's session must not leave through another client
-                return bound if manager._clients.get(getattr(bound, '_client_id', None)) is bound else None
+            bound_registered = (bound is not None
+                                and manager._clients.get(getattr(bound, '_client_id', None)) is bound)
             clients = [c for c in manager._clients.values()
                        if hasattr(c, '_resources') and 'events' in c._resources]
-        # Nothing bound (e.g. a new thread): an open session names its client. An ended
-        # session, or one no client here tracks, still goes to the first registered client.
-        # Checked outside the registry lock, so the two locks never nest.
+        # An open session names its client, even when another client is bound: an explicit
+        # session_id can belong to any of them. Checked outside the registry lock, so the
+        # two locks never nest.
         if session_id:
+            if bound_registered and _has_session(bound, session_id):
+                return bound
             for client in clients:
-                if _has_session(client, session_id):
+                if client is not bound and _has_session(client, session_id):
                     return client
+        if bound is not None:
+            # a closed client's session must not leave through another client
+            return bound if bound_registered else None
+        # Nothing bound (e.g. a new thread) and no client tracks the session (ended or
+        # unknown): the first registered client, as before.
         return clients[0] if clients else None
     except Exception as e:
         debug(f"[Event] Failed to get a client from the registry: {e}")
