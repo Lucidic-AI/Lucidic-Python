@@ -11,6 +11,7 @@ with respx.
 import asyncio
 import json
 import logging
+import threading
 
 import httpx
 import pytest
@@ -403,11 +404,11 @@ _TWO_CLIENTS = {
 }
 
 
-class TestEventsUseTheSessionsClient:
-    """With two clients, module-level events in the second client's session go through that client.
+class _TwoClients:
+    """Two registered clients; the second one owns the session.
 
     The first registered client is never the session's client here, so a lookup that ignores
-    the bound client sends to the wrong URL, with the wrong key and blob threshold.
+    the session's client sends to the wrong URL, with the wrong key and blob threshold.
     """
 
     @pytest.fixture
@@ -417,6 +418,7 @@ class TestEventsUseTheSessionsClient:
             for url, session in ((_URL_A, _SESSION_A), (_URL_B, _SESSION_B), (_SAAS_US, _SESSION_A)):
                 router.post(f"{url}/initsession").mock(return_value=httpx.Response(201, json={"session_id": session}))
                 router.post(f"{url}/events").mock(return_value=httpx.Response(201, json={"blob_url": _BLOB_URLS[url]}))
+                router.post(f"{url}/endsession").mock(return_value=httpx.Response(200, json={}))
                 router.put(_BLOB_URLS[url]).mock(return_value=httpx.Response(200))
             yield router
 
@@ -431,18 +433,49 @@ class TestEventsUseTheSessionsClient:
         second.close()
         first.close()
 
+    @pytest.fixture
+    def uncaught(self, monkeypatch):
+        """Hand an exception to the excepthook, without the shutdown and the chained hook."""
+        manager = ShutdownManager()
+        monkeypatch.setattr(manager, "_handle_shutdown", lambda trigger: None)
+        monkeypatch.setattr(manager, "_previous_excepthook", lambda *args: None)
+
+        def report(message):
+            try:
+                raise RuntimeError(message)
+            except RuntimeError as exc:
+                manager._exception_handler(type(exc), exc, exc.__traceback__)
+        return report
+
+    @pytest.fixture
+    def logged(self, caplog):
+        caplog.set_level(logging.WARNING, logger="Lucidic")
+        return caplog
+
     @staticmethod
-    def _assert_sent_by_second(router):
-        events, blob_hosts = [], []
+    def _events(router):
+        """(host, Authorization, session_id, needs_blob) of each event POST, on any host."""
+        sent = []
         for call in router.calls:
-            request = call.request
-            if request.method == "PUT":
-                blob_hosts.append(request.url.host)
-            elif request.url.path.endswith("/events"):
-                body = json.loads(request.content)
-                events.append((request.url.host, request.headers["authorization"], body["session_id"], body["needs_blob"]))
-        assert events == [("b.byoc.test", "Api-Key key-b", _SESSION_B, True)]
+            if call.request.url.path.endswith("/events"):
+                body = json.loads(call.request.content)
+                sent.append((call.request.url.host, call.request.headers["authorization"], body["session_id"], body["needs_blob"]))
+        return sent
+
+    @classmethod
+    def _assert_sent_by_second(cls, router):
+        blob_hosts = [call.request.url.host for call in router.calls if call.request.method == "PUT"]
+        assert cls._events(router) == [("b.byoc.test", "Api-Key key-b", _SESSION_B, True)]
         assert blob_hosts == ["blob.b.test"]
+
+    @classmethod
+    def _assert_dropped(cls, router, logged):
+        assert cls._events(router) == []
+        assert "no client registered" in logged.text
+
+
+class TestEventsUseTheSessionsClient(_TwoClients):
+    """With two clients, module-level events in the second client's session go through that client."""
 
     def test_create_event_goes_through_the_sessions_client(self, second, backends):
         with second.sessions.create(session_name="s", auto_end=False):
@@ -461,13 +494,49 @@ class TestEventsUseTheSessionsClient:
         sdk_event.flush(timeout=5)
         self._assert_sent_by_second(backends)
 
-    def test_uncaught_exception_event_goes_through_the_sessions_client(self, second, backends, monkeypatch):
-        manager = ShutdownManager()
-        monkeypatch.setattr(manager, "_handle_shutdown", lambda trigger: None)
-        monkeypatch.setattr(manager, "_previous_excepthook", lambda *args: None)
+    def test_uncaught_exception_event_goes_through_the_sessions_client(self, second, backends, uncaught):
         with second.sessions.create(session_name="s", auto_end=False):
-            try:
-                raise RuntimeError(_MEDIUM)
-            except RuntimeError as exc:
-                manager._exception_handler(type(exc), exc, exc.__traceback__)
+            uncaught(_MEDIUM)
         self._assert_sent_by_second(backends)
+
+
+class TestClosedClientDoesNotLendItsSession(_TwoClients):
+    """After the session's client closes, its events are dropped, never sent by the first client.
+
+    close() unregisters the client but leaves it bound to the context it was used in.
+    """
+
+    def test_create_event(self, second, backends, logged):
+        with second.sessions.create(session_name="s", auto_end=False):
+            second.close()
+            sdk_event.create_event(type="generic", details="after close")
+        self._assert_dropped(backends, logged)
+
+    def test_acreate_event(self, second, backends, logged):
+        with second.sessions.create(session_name="s", auto_end=False):
+            second.close()
+            asyncio.run(sdk_event.acreate_event(type="generic", details="after close"))
+        self._assert_dropped(backends, logged)
+
+    def test_uncaught_exception(self, second, backends, logged, uncaught):
+        with second.sessions.create(session_name="s", auto_end=False):
+            second.close()
+            uncaught("after close")
+        self._assert_dropped(backends, logged)
+
+    def test_emit_event_still_queued_when_the_client_closes(self, second, backends, logged, monkeypatch):
+        # close() does not wait for module-level emits; hold the worker until the client is closed.
+        closed = threading.Event()
+        send = sdk_event.acreate_event
+
+        async def send_after_close(*args, **kwargs):
+            closed.wait(5)
+            return await send(*args, **kwargs)
+
+        monkeypatch.setattr(sdk_event, "acreate_event", send_after_close)
+        with second.sessions.create(session_name="s", auto_end=False):
+            sdk_event.emit_event(type="generic", details="queued")
+            second.close()
+            closed.set()
+        sdk_event.flush(timeout=5)
+        self._assert_dropped(backends, logged)

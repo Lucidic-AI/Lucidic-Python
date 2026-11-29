@@ -176,17 +176,18 @@ def _get_event_client():
     """Get the client that sends module-level events.
 
     Returns:
-        The client bound to the current context if it is still registered,
-        else the first registered client with an event resource, or None.
+        The client bound to the current context while it is registered (None once it
+        is closed). With no client bound, the first registered client with an event
+        resource. None if there is no such client.
     """
     try:
         from .shutdown_manager import get_shutdown_manager
         manager = get_shutdown_manager()
         bound = get_active_client()
         with manager._client_lock:
-            # a session's events go through the client that owns the session
-            if bound is not None and manager._clients.get(getattr(bound, '_client_id', None)) is bound:
-                return bound
+            if bound is not None:
+                # a closed client's session must not leave through another client
+                return bound if manager._clients.get(getattr(bound, '_client_id', None)) is bound else None
             for client in manager._clients.values():
                 if hasattr(client, '_resources') and 'events' in client._resources:
                     return client
