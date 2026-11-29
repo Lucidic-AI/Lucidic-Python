@@ -11,7 +11,6 @@ with respx.
 import asyncio
 import json
 import logging
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -141,7 +140,7 @@ class TestFlagSetNoURL:
         assert "will not fall back to Lucidic SaaS" in msg
 
     def test_legacy_get_config_raises(self, flag):
-        # The legacy module-level paths (sdk/event.py, sdk/session.py) read config here.
+        # Code that runs without a client (e.g. HttpClient() with no config) reads config here.
         with pytest.raises(ValueError, match=_NO_URL):
             get_config()
 
@@ -380,11 +379,13 @@ class TestModuleLevelEvents:
         assert json.loads(events.calls.last.request.content)["needs_blob"] is True
         assert upload.called
 
-    def test_without_a_client_the_global_config_is_used(self, registry, monkeypatch):
-        reads = []
-        monkeypatch.setattr(sdk_event, "get_config", lambda: reads.append(1) or SimpleNamespace(blob_threshold=65536))
-        sdk_event.create_event(type="generic", session_id=_SESSION, details="nowhere to send")
-        assert reads == [1]
+    def test_without_a_client_the_event_is_dropped_with_a_warning(self, registry, flag, caplog):
+        # Nothing can be sent, so the env-only config (which raises here: flag set, no URL) is not read.
+        with caplog.at_level(logging.WARNING, logger="Lucidic"):
+            sync_id = sdk_event.create_event(type="generic", session_id=_SESSION, details="nowhere to send")
+            async_id = asyncio.run(sdk_event.acreate_event(type="generic", session_id=_SESSION, details="nowhere"))
+        assert sync_id and async_id
+        assert caplog.text.count("no client registered") == 2
 
 
 _URL_A = "https://a.byoc.test/api"

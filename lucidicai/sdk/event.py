@@ -13,7 +13,6 @@ import traceback
 import httpx
 
 from .context import current_parent_event_id, get_active_client
-from ..core.config import get_config
 from .event_builder import EventBuilder
 from ..utils.logger import debug, warning, error, truncate_id
 
@@ -207,11 +206,9 @@ def _get_event_resource():
 
 
 def _get_event_config():
-    """Config of the client that sends the event; the env-only global config only with no client."""
+    """Config of the client that sends the event; None with no client, as nothing is sent then."""
     client = _get_event_client()
-    if client is not None:
-        return client.config
-    return get_config()
+    return client.config if client is not None else None
 
 
 def create_event(
