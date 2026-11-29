@@ -513,6 +513,15 @@ class TestEventsUseTheSessionsClient(_TwoClients):
             sdk_event.create_event(type="generic", details=_MEDIUM)
         self._assert_sent_by_second(backends)
 
+    def test_thread_without_a_bound_client_uses_the_client_that_has_the_session(self, second, backends):
+        # A new thread starts with an empty context, so only the session id points to the client.
+        with second.sessions.create(session_name="s", auto_end=False) as session:
+            worker = threading.Thread(target=sdk_event.create_event, kwargs=dict(
+                type="generic", session_id=session.session_id, details=_MEDIUM))
+            worker.start()
+            worker.join()
+        self._assert_sent_by_second(backends)
+
 
 class TestClosedClientDoesNotLendItsSession(_TwoClients):
     """After the session's client closes, its events are dropped, never sent by the first client.
