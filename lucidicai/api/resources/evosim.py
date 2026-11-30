@@ -68,7 +68,9 @@ class EvoSimsResource:
 
         The file must contain a JSON object; its top-level keys become the
         request payload for the training run. ``agent_id`` is filled in from
-        the client config when the file doesn't provide one.
+        the client config when the file doesn't provide one. The config may
+        name a ``baseline_run_id`` (a completed baseline eval run) instead of
+        an ``experiment_id``; the run then starts from that eval run.
 
         Args:
             config_json_file: Path to the JSON training config
