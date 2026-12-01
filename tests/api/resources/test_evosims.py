@@ -1,5 +1,7 @@
 """client.evosims run management (list / get / cancel / iteration_instances
 / wait_for). The gen-3 train() kickoff is covered elsewhere (agent-id guard test)."""
+import json
+
 import httpx
 import pytest
 import respx
@@ -66,6 +68,26 @@ class TestModel:
         run = EvoSim.from_dict(_evosim(1, iterations=[_iteration(), _iteration(evosimiteration_id="it2")]))
         assert all(isinstance(it, EvoSimIteration) for it in run.iterations)
         assert run.iterations[0].evosimiteration_id == "it1"
+
+    def test_evosim_model_reads_baseline_run_id(self):
+        run = EvoSim.from_dict(_evosim(1, baseline_run_id="b1"))
+        assert run.baseline_run_id == "b1"
+        assert "baseline_run_id" not in run.extra
+        assert EvoSim.from_dict(_evosim(1)).baseline_run_id is None
+
+
+class TestTrain:
+    @respx.mock
+    def test_train_forwards_baseline_run_id(self, evosims, tmp_path):
+        route = respx.post(f"{_BASE}/sdk/evosim/training-run").mock(
+            return_value=httpx.Response(201, json={"evosim": _evosim(1, baseline_run_id="b1")}))
+        config = tmp_path / "train.json"
+        config.write_text(json.dumps({"baseline_run_id": "b1", "name": "n"}))
+        evosims.train(config)
+        sent = json.loads(route.calls.last.request.content)
+        # the transport stamps current_time on every body; the config keys pass through as given.
+        assert {k: sent[k] for k in ("baseline_run_id", "name", "agent_id")} == {
+            "baseline_run_id": "b1", "name": "n", "agent_id": "a1"}
 
 
 class TestList:

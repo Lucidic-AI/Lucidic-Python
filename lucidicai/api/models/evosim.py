@@ -43,6 +43,8 @@ class EvoSim(APIModel):
     evosim_id: str
     agent_id: Optional[str] = None
     experiment_id: Optional[str] = None
+    # the eval run the run started from; null for an experiment kickoff
+    baseline_run_id: Optional[str] = None
     name: Optional[str] = None
     description: Optional[str] = None
     max_iterations: Optional[int] = None
