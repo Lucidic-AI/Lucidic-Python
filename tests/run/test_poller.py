@@ -206,13 +206,13 @@ def test_poller_clients_are_never_production(make_poller, monkeypatch, claim, ba
     monkeypatch.setenv("LUCIDIC_PRODUCTION", "true")
     prod = LucidicAI(api_key="test-key", agent_id=AGENT_ID, production=True)
     try:
-        poller = make_poller(client=prod, stop_after=1)
+        poller = make_poller(lambda run: run.__enter__(), client=prod, stop_after=1)
         assert all(c._production is False for c in poller._clients.values())
         backend["initsession"].mock(return_value=error(500))
         claim.side_effect = replies(claim_reply(job()))
-        poller._run_case = lambda run: run.__enter__()
         with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
             poller.run()
+        assert backend["initsession"].call_count == 1
         assert not_opened(caplog)
     finally:
         prod.close(eval_flush_timeout=0)
