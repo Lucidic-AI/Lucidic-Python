@@ -476,6 +476,111 @@ def test_sigterm_drains_the_job_and_poll_returns(client, claim, caplog):
     assert any("draining" in r.getMessage() and JOB_ID in r.getMessage() for r in caplog.records)
 
 
+# ==================== any thread ====================
+
+def test_poller_on_a_worker_thread_start_stop_join(make_poller, claim, backend):
+    claim.side_effect = replies(claim_reply(job()))
+    done = []
+    poller = make_poller(lambda run: (enter(run), done.append(run.session_id)))
+    before = signal.getsignal(signal.SIGTERM)
+    starter = threading.Thread(target=poller.start)
+    starter.start()
+    starter.join(5)
+    wait_until(lambda: done)
+    assert poller._thread.name == "lucidic-poller" and poller._thread.daemon
+    poller.stop()
+
+    assert poller.join(5) is True
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert done == [SESSION_ID]
+    assert backend["initsession"].call_count == 1 and backend["updatesession"].call_count == 1
+
+
+def test_start_twice_raises(make_poller, claim):
+    claim.side_effect = replies()
+    poller = make_poller()
+    poller.start()
+    with pytest.raises(RuntimeError, match="runs once"):
+        poller.start()
+    with pytest.raises(RuntimeError, match="runs once"):
+        poller.run()
+    poller.stop()
+    assert poller.join(5) is True
+
+
+def test_join_before_start_raises(make_poller):
+    with pytest.raises(RuntimeError, match="start"):
+        make_poller().join()
+
+
+# ==================== hand-off ====================
+
+def _after_each_job(poller):
+    """Wait for the in-flight jobs before each sleep, so the next claim sees the freed slots."""
+    first_sleep = poller._sleep
+
+    def sleep(seconds):
+        wait_until(lambda: not poller._jobs)
+        first_sleep(seconds)
+
+    poller._sleep = sleep
+
+
+def test_handoff_gets_a_job_and_never_touches_the_session(make_poller, claim, backend):
+    claim.side_effect = replies(claim_reply(job(temperature=0.2)))
+    got = []
+    poller = make_poller(got.append, stop_after=2, workers=2, handoff=True)
+    _after_each_job(poller)
+    poller.run()
+
+    [handed] = got
+    assert isinstance(handed, lucidic.Job)
+    assert (handed.job_id, handed.session_id, handed.agent_id) == (JOB_ID, SESSION_ID, AGENT_ID)
+    assert (handed.module_key, handed.rollout, handed.claim_expires_at) == (
+        "eval_run", 0, "2026-11-11T00:02:00+00:00")
+    assert handed.payload == full_payload(temperature=0.2)
+    assert handed.extra["evosim_id"] == "e1e1e1e1-0000-0000-0000-000000000000"
+    assert backend["initsession"].call_count == 0 and backend["updatesession"].call_count == 0
+    assert backend["tools"].call_count == 0
+    assert [json.loads(c.request.content)["max_jobs"] for c in claim.calls] == [2, 2]   # the slot freed
+
+
+def test_handoff_error_is_logged_and_polling_continues(make_poller, claim, backend, caplog):
+    claim.side_effect = replies(claim_reply(job()))
+
+    def handler(handed):
+        raise RuntimeError("queue down")
+
+    poller = make_poller(handler, stop_after=2, handoff=True)
+    _after_each_job(poller)
+    with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
+        poller.run()
+
+    assert claim.call_count == 2
+    [failed] = [r for r in caplog.records if "handoff failed" in r.getMessage()]
+    assert failed.levelno == logging.ERROR and JOB_ID in failed.getMessage() and failed.exc_info
+    assert not not_opened(caplog)
+    assert backend["initsession"].call_count == 0
+
+
+def test_poll_passes_handoff_through(client, claim, backend):
+    claim.side_effect = replies(claim_reply(job()))
+    got = []
+
+    def handler(handed):
+        got.append(handed)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    lucidic.poll(handler, workers=1, client=client, handoff=True)
+
+    assert [type(h) for h in got] == [lucidic.Job]
+    assert backend["initsession"].call_count == 0
+
+
+def test_poller_is_exported():
+    assert lucidic.Poller is Poller
+
+
 # ==================== start_run, train, models ====================
 
 def test_start_run_without_webhook_url_sends_none_and_warns_on_pull(client, backend, caplog):

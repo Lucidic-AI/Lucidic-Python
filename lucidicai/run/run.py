@@ -72,6 +72,8 @@ class Run:
         self._attached = bool(snapshot.get("attached"))
         self._parent_mock = bool(snapshot.get("mock"))
         self._parent_session_id: Optional[str] = snapshot.get("session_id")
+        # the case's agent (a pull job's): InitSession starts the case only under it
+        self._agent_id: Optional[str] = snapshot.get("agent_id")
         self._server_session_id: Optional[str] = None
         self._entered = False
         self._session: Optional[Session] = None
@@ -108,11 +110,14 @@ class Run:
 
     @property
     def client(self) -> "LucidicAI":
-        """The client passed to ``load()``, else one built from env and closed on exit."""
+        """The client passed to ``load()``, else one built from env and closed on exit.
+
+        A built client takes the case's agent, when known, over ``$LUCIDIC_AGENT_ID``.
+        """
         if self._client is None:
             from ..client import LucidicAI
 
-            self._client = LucidicAI()
+            self._client = LucidicAI(agent_id=self._agent_id)
         return self._client
 
     # ==================== Prompts ====================
@@ -243,6 +248,8 @@ class Run:
         self._begin()
         try:
             self._tools._ensure()
+            if not self._attached:
+                self._warn_agent_mismatch()
             self._session = self._attach() if self._attached else self.client.sessions.create(**self._session_kwargs())
             self._server_session_id = self._session.session_id
         except BaseException:
@@ -254,6 +261,8 @@ class Run:
         self._begin()
         try:
             await self._tools._aensure()
+            if not self._attached:
+                self._warn_agent_mismatch()
             self._session = self._attach() if self._attached else await self.client.sessions.acreate(**self._session_kwargs())
             self._server_session_id = self._session.session_id
         except BaseException:
@@ -336,6 +345,16 @@ class Run:
             raise InvalidOperationError("a Run is entered once; load() a new one per case")
         self._entered = True
 
+    def _warn_agent_mismatch(self) -> None:
+        from .load import _canonical
+
+        theirs = self.client.agent_id
+        if self._agent_id and theirs and _canonical(self._agent_id) != _canonical(theirs):
+            logger.warning(
+                f"[Run] case {self._ids.session_id} belongs to agent {self._agent_id} but run.client is "
+                f"agent {theirs}: InitSession will not start the case, so it returns to the queue "
+                "after its claim timeout")
+
     def _session_kwargs(self) -> Dict[str, Any]:
         ids = self._ids
         return {
@@ -384,6 +403,7 @@ class Run:
             "attached": is_open,
             "session_id": self._server_session_id if is_open else None,
             "mock": is_open and self._mock_bound(),
+            "agent_id": self._agent_id,
         }
         return json.dumps(payload)
 

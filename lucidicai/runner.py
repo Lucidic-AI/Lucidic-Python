@@ -2,6 +2,7 @@
 
     lucidic.serve(run_case, port=8080)  # host defaults to 127.0.0.1
     lucidic.poll(run_case)              # outbound only; see poll() and Poller
+    lucidic.Poller(run_case).start()    # the same, on any thread; stop() then join()
 
 ``serve``: verify, dedupe, bounded pool, reply 202 fast.
 
@@ -32,7 +33,6 @@ import os
 import signal
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,7 +58,7 @@ from .api.resources.rollout_jobs import (  # noqa: F401  re-exported: lucidicai.
     MIN_CLAIM_TIMEOUT_SECONDS,
 )
 from .run import Run, load
-from .run.load import webhook_keys
+from .run.load import _canonical, webhook_keys
 from .webhook import SECRET_ENV_VAR, SIGNATURE_HEADER
 from .webhook.signing import Secret
 
@@ -321,13 +321,6 @@ NO_PULL_QUEUE = (
 )
 
 
-def _canonical(agent_id: Any) -> str:
-    try:
-        return str(uuid.UUID(str(agent_id)))
-    except ValueError:
-        return str(agent_id)
-
-
 def _poll_agent_ids(agent_ids: Optional[Iterable[str]], client: Optional["LucidicAI"]) -> List[str]:
     if isinstance(agent_ids, str):
         agent_ids = [agent_ids]
@@ -380,14 +373,23 @@ def _poll_clients(
 
 
 class Poller:
-    """Claims pull-mode jobs and runs each as a Run on ``workers`` threads; see ``poll``."""
+    """Claims pull-mode jobs and calls ``handler`` for each on ``workers`` threads; see ``poll``.
+
+    Runs on any thread and installs no signal handlers: ``run()`` blocks the
+    calling thread, ``start()`` runs it on a daemon thread. ``stop()`` stops
+    claiming; the poller then waits for the handlers in flight and closes its
+    clients (``join()`` returns True once that is done). A Poller runs once.
+
+    ``handler`` gets a ``Run``, or with ``handoff=True`` the ``Job`` itself.
+    """
 
     def __init__(
         self,
-        run_case: Callable[[Run], Any],
+        handler: Callable[[Any], Any],
         agent_ids: Optional[Iterable[str]] = None,
         workers: int = DEFAULT_WORKERS,
         *,
+        handoff: bool = False,
         client: Optional["LucidicAI"] = None,
         require_base_url: bool = True,
         claim_timeout_seconds: Optional[int] = None,
@@ -402,7 +404,10 @@ class Poller:
             raise ValueError(f"claim_timeout_seconds must be {MIN_CLAIM_TIMEOUT_SECONDS} to "
                              f"{MAX_CLAIM_TIMEOUT_SECONDS}, got {claim_timeout_seconds}")
         self._claim_timeout = claim_timeout_seconds
-        self._run_case = run_case
+        self._handler = handler
+        self._handoff = handoff
+        self._ran = False
+        self._thread: Optional[threading.Thread] = None
         self._agent_ids = _poll_agent_ids(agent_ids, client)
         self._workers = workers
         self._stop = threading.Event()
@@ -427,8 +432,31 @@ class Poller:
         self._stop.set()
         self._freed.set()
 
+    def start(self) -> None:
+        """``run()`` on a daemon thread named ``lucidic-poller``; then ``stop()`` and ``join()``."""
+        self._mark_ran()
+        self._thread = threading.Thread(target=self._loop, name="lucidic-poller", daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: Optional[float] = None) -> bool:
+        """Wait for a ``start()``-ed poller to drain and close. True once it has."""
+        if self._thread is None:
+            raise RuntimeError("join() needs start()")
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
     def run(self) -> None:
-        """Claim and run jobs until ``stop()``, then drain and close (``close``)."""
+        """Claim and handle jobs until ``stop()``, then drain and close (``close``). Any thread."""
+        self._mark_ran()
+        self._loop()
+
+    def _mark_ran(self) -> None:
+        with self._lock:
+            if self._ran:
+                raise RuntimeError("a Poller runs once: build a new one")
+            self._ran = True
+
+    def _loop(self) -> None:
         logger.info(f"lucidic poller polling {self.base_url} for agents {self._agent_ids} with {self._workers} workers")
         try:
             while not self._stop.is_set():
@@ -522,7 +550,7 @@ class Poller:
             return
         try:
             job = Job.from_dict(raw)
-            run = job.to_run(self._clients[_canonical(job.agent_id)])
+            run = None if self._handoff else job.to_run(self._clients[_canonical(job.agent_id)])
         except Exception:
             logger.exception(f"job {job_id}: cannot start it; it returns to the queue after its claim timeout")
             return
@@ -532,10 +560,17 @@ class Poller:
 
     # ---- work ----
 
-    def _work(self, job: Job, run: Run) -> None:
+    def _work(self, job: Job, run: Optional[Run]) -> None:
         try:
+            if run is None:  # hand-off: whoever gets the job opens the session
+                try:
+                    self._handler(job)
+                except Exception:
+                    logger.exception(
+                        f"job {job.job_id}: handoff failed; the case returns to the queue after its claim timeout")
+                return
             try:
-                self._run_case(run)
+                self._handler(run)
             except Exception:
                 logger.exception(f"job {job.job_id}: run_case raised")
             if run.session_id is None:  # None until the server opened the session
@@ -554,6 +589,7 @@ def poll(
     agent_ids: Optional[Iterable[str]] = None,
     workers: int = DEFAULT_WORKERS,
     *,
+    handoff: bool = False,
     client: Optional["LucidicAI"] = None,
     require_base_url: bool = True,
     claim_timeout_seconds: Optional[int] = None,
@@ -561,7 +597,8 @@ def poll(
     """Claim pull-mode eval-run cases and call ``run_case(run)`` for each, until SIGTERM/SIGINT.
 
     The pull-mode twin of ``serve``, with the same ``run_case`` contract; it needs
-    outbound access only. Call it from the main thread.
+    outbound access only. Call it from the main thread; off it, use ``Poller``
+    (``start()``, ``stop()``, ``join()``), which installs no signal handlers.
 
     - ``agent_ids`` default to ``[client.agent_id]``. The poller builds its own
       client per agent (``run.client``), copying ``client``'s api key, base URL,
@@ -576,6 +613,13 @@ def poll(
       to 3 claims. ``with run:`` opens it. The poller never opens a session itself:
       a ``run_case`` that returns or raises before ``with run:`` gets one warning,
       and the case returns to the queue unless another process opens it.
+    - ``handoff=True``: ``run_case(job)`` gets the ``Job``, not a Run, and should
+      return once the job is queued elsewhere (``job.to_json()`` as
+      ``LUCIDIC_RUN``, or ``lucidicai.load(payload=...)``). The poller never opens
+      or ends the session; whoever runs the job calls InitSession with its
+      ``session_id`` before ``job.claim_expires_at``. ``workers`` caps the
+      handler calls at once. A handler that raises is logged, and the case
+      returns to the queue after its claim timeout.
     - SIGTERM or SIGINT stops claiming, waits for the jobs in flight, closes the
       clients and returns. A second signal force quits.
     - ``require_base_url`` (default True): with no ``LUCIDIC_BASE_URL`` and no
@@ -588,7 +632,7 @@ def poll(
         RuntimeError: called off the main thread.
     """
     _require_main_thread()
-    poller = Poller(run_case, agent_ids, workers, client=client, require_base_url=require_base_url,
-                    claim_timeout_seconds=claim_timeout_seconds)
+    poller = Poller(run_case, agent_ids, workers, handoff=handoff, client=client,
+                    require_base_url=require_base_url, claim_timeout_seconds=claim_timeout_seconds)
     with _drain_on_signal(poller.stop):  # also around the drain, so a second signal force quits it
         poller.run()

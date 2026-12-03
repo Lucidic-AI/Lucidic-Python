@@ -1,4 +1,4 @@
-"""``lucidicai.load()``: one Run from a webhook delivery, ``$LUCIDIC_RUN`` or ``--lucidic-run``.
+"""``lucidicai.load()``: one Run from a webhook delivery, ``payload=``, ``$LUCIDIC_RUN`` or ``--lucidic-run``.
 
 Payload: ``session_id`` (required); ``datasetitem_id``, ``experiment_id``,
 ``checkpoint_id``, ``eval_run_id`` and ``input`` (optional); other keys go to ``params``.
@@ -36,14 +36,15 @@ def load(
     eval_run_id: Optional[str] = None,
     input: Any = _UNSET,
     params: Optional[Mapping[str, Any]] = None,
+    payload: Union[str, bytes, Mapping[str, Any], None] = None,
 ) -> Run:
     """Return the run to execute. No network I/O, so a webhook handler can still reply 202 fast.
 
     The first source found wins: a webhook ``body`` (verified against
     ``signature``, the ``X-Lucidic-Signature`` value, before it is parsed),
-    else ``$LUCIDIC_RUN``, else ``--lucidic-run`` in ``sys.argv`` (each a JSON
-    object or a path to one). Keyword arguments then override single fields;
-    with no source they describe the whole run (local runs).
+    else ``payload``, else ``$LUCIDIC_RUN``, else ``--lucidic-run`` in
+    ``sys.argv`` (each a JSON object or a path to one). Keyword arguments then
+    override single fields; with no source they describe the whole run (local runs).
 
     Args:
         body: The raw webhook request body, never re-serialised JSON.
@@ -52,6 +53,8 @@ def load(
         secret: Webhook secret, or a list of them while one rotates; default
             ``$LUCIDIC_WEBHOOK_SECRET`` (comma-separated for rotation).
         params: Extra params, merged over the payload's unknown keys.
+        payload: An unsigned run, e.g. ``job.to_json()`` from a queue or a k8s
+            Job: inline JSON (str or bytes, not a path) or a mapping. Not with ``body``.
 
     A signed delivery verifies again if replayed within the 300 s window, so a
     webhook receiver should dedupe on ``session_id``.
@@ -60,9 +63,9 @@ def load(
         RunSignatureError: bad or missing signature (reply 401).
         RunPayloadError: not a valid run (reply 422).
         RunSecretMissingError: a webhook body but no secret (reply 412).
-        RunLoadError: no run found (500).
+        RunLoadError: no run found, or both ``body`` and ``payload`` (500).
     """
-    payload = _from_source(body, signature, secret)
+    payload = _from_source(body, signature, secret, payload)
     if payload is None and session_id is None:
         raise RunLoadError(
             f"no run found: pass a webhook body, set {RUN_ENV_VAR}, pass {RUN_ARG} or session_id="
@@ -79,9 +82,16 @@ def load(
     return _run_from_payload({**(payload or {}), **overrides}, params or {}, client)
 
 
-def _from_source(body: Union[bytes, str, None], signature: Optional[str], secret: Optional[Secret]) -> Any:
+def _from_source(
+    body: Union[bytes, str, None], signature: Optional[str], secret: Optional[Secret],
+    payload: Union[str, bytes, Mapping[str, Any], None],
+) -> Any:
     if body is not None:
+        if payload is not None:
+            raise RunLoadError("pass body or payload, not both")
         return _from_webhook(body, signature, secret)
+    if payload is not None:
+        return dict(payload) if isinstance(payload, Mapping) else _json(payload, "payload")
     value = os.environ.get(RUN_ENV_VAR)
     if value:
         return _from_value(value, RUN_ENV_VAR)
@@ -155,9 +165,17 @@ def _snapshot(payload: Mapping[str, Any]) -> Dict[str, Any]:
     if not (isinstance(snapshot, dict)
             and isinstance(snapshot.get("prompts") or {}, dict)
             and isinstance(snapshot.get("tools") or [], list)
-            and isinstance(snapshot.get("session_id") or "", str)):
+            and isinstance(snapshot.get("session_id") or "", str)
+            and isinstance(snapshot.get("agent_id") or "", str)):
         raise RunPayloadError(f"{SNAPSHOT_KEY} is malformed")
     return snapshot
+
+
+def _canonical(agent_id: Any) -> str:
+    try:
+        return str(uuid.UUID(str(agent_id)))
+    except ValueError:
+        return str(agent_id)
 
 
 def _run_from_payload(payload: Dict[str, Any], params: Mapping[str, Any], client: Optional["LucidicAI"]) -> Run:

@@ -218,6 +218,42 @@ def test_env_wins_over_argv(monkeypatch):
     assert lucidic.load().ids.session_id == SESSION_ID
 
 
+# ---- payload= (unsigned) -------------------------------------------------------
+
+@pytest.mark.parametrize("encode", [json.dumps, lambda p: json.dumps(p).encode(), dict],
+                         ids=["str", "bytes", "mapping"])
+def test_payload_kwarg_loads_str_bytes_and_mapping_unsigned(encode):
+    run = lucidic.load(payload=encode(full_payload(style="formal")))
+    assert run.ids.session_id == SESSION_ID and run.ids.datasetitem_id == ITEM_ID
+    assert run.input == full_payload()["input"] and dict(run.params) == {"style": "formal"}
+
+
+def test_payload_wins_over_env_and_argv(monkeypatch):
+    monkeypatch.setenv("LUCIDIC_RUN", json.dumps(full_payload(session_id=OTHER_ID)))
+    monkeypatch.setattr(sys, "argv", ["agent.py", "--lucidic-run", json.dumps(full_payload(session_id=OTHER_ID))])
+    assert lucidic.load(payload=json.dumps(full_payload())).ids.session_id == SESSION_ID
+
+
+def test_body_and_payload_together_is_a_load_error():
+    body, signature = signed(full_payload())
+    with pytest.raises(RunLoadError, match="not both"):
+        lucidic.load(body, signature, secret=SECRET, payload=full_payload())
+
+
+def test_payload_is_inline_json_not_a_path(tmp_path):
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(full_payload()))
+    with pytest.raises(RunPayloadError) as exc:
+        lucidic.load(payload=str(path))
+    assert exc.value.status_code == 422
+
+
+def test_snapshot_agent_id_must_be_a_string():
+    with pytest.raises(RunPayloadError) as exc:
+        lucidic.load(payload=full_payload(_lucidic={"agent_id": 7}))
+    assert exc.value.status_code == 422
+
+
 # ---- explicit arguments --------------------------------------------------------
 
 def test_explicit_args_override_the_source(monkeypatch):

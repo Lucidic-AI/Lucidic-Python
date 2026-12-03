@@ -90,7 +90,7 @@ from . import webhook
 from .run import Run, RunIds, RunTools, load
 
 # Eval-run runners: webhook (push) and poller (pull)
-from .runner import MemoryDedupe, Runner, poll, serve
+from .runner import MemoryDedupe, Poller, Runner, poll, serve
 
 # Version
 __version__ = "4.1.0"
@@ -168,6 +168,7 @@ __all__ = [
     "serve",
     # Poller (pull mode)
     "poll",
+    "Poller",
     "Job",
     # Version
     "__version__",

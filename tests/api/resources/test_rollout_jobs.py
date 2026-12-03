@@ -103,6 +103,14 @@ def test_job_to_run_and_to_json_carry_the_agent():
         client.close(eval_flush_timeout=0)
 
 
+def test_load_payload_round_trips_a_job():
+    job = Job.from_dict(_job())
+    run = lucidicai.load(payload=job.to_json())
+    assert run.ids.session_id == SESSION and run.input == {"q": 1}
+    assert dict(run.params) == {"temperature": 0.2}
+    assert run._agent_id == AGENT
+
+
 def test_client_wires_the_resource_and_job_is_exported():
     client = lucidicai.LucidicAI(api_key="k", agent_id=AGENT, base_url="https://stub.lucidic.test",
                                  production=False)
