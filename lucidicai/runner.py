@@ -2,6 +2,7 @@
 
     lucidic.serve(run_case, port=8080)  # host defaults to 127.0.0.1
     lucidic.poll(run_case)              # outbound only; see poll() and Poller
+    lucidic.Poller(run_case).start()    # the same, on any thread; stop() then join()
 
 ``serve``: verify, dedupe, bounded pool, reply 202 fast.
 
@@ -32,18 +33,16 @@ import os
 import signal
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Set, Tuple
 
 import httpx
 
 from .core.errors import (
     APIError,
     AuthError,
-    ConflictError,
     InsufficientScopeError,
     NotFoundError,
     RateLimitError,
@@ -51,8 +50,15 @@ from .core.errors import (
     RunSecretMissingError,
     ServiceUnavailableError,
 )
+from .api.models.rollout_job import Job
+from .api.resources.rollout_jobs import (  # noqa: F401  re-exported: lucidicai.runner.CLAIM_PATH
+    CLAIM_PATH,
+    MAX_CLAIM,
+    MAX_CLAIM_TIMEOUT_SECONDS,
+    MIN_CLAIM_TIMEOUT_SECONDS,
+)
 from .run import Run, load
-from .run.load import _run_from_payload, webhook_keys
+from .run.load import _canonical, webhook_keys
 from .webhook import SECRET_ENV_VAR, SIGNATURE_HEADER
 from .webhook.signing import Secret
 
@@ -305,25 +311,14 @@ def serve(
 
 # ==================== Pull mode ====================
 
-CLAIM_PATH = "sdk/v2/rollout-jobs/claim"
-MAX_CLAIM = 10                # the backend's max_jobs cap
 DEFAULT_POLL_AFTER = 5.0      # a claim reply without poll_after_seconds
-HEARTBEAT_SECONDS = 30.0      # leases: 120 s for a claimed case, 180 s for a running one
-HEARTBEAT_TIMEOUT = 5.0       # per request, so slow calls cannot cost the other jobs their lease
 MAX_BACKOFF = 60.0
 SLOW_RETRY = 60.0             # 401, 403, and a backend with no pull queue
 NO_AGENTS_LOG_EVERY = 60.0
 NO_PULL_QUEUE = (
-    "the backend has no pull queue (claim answered 404); it needs a backend release "
-    "with the pull rollout queue (LUC-1279) or later"
+    "the backend has no pull queue (claim answered 404); "
+    "upgrade the Lucidic backend to a release with pull-mode eval runs"
 )
-
-
-def _canonical(agent_id: Any) -> str:
-    try:
-        return str(uuid.UUID(str(agent_id)))
-    except ValueError:
-        return str(agent_id)
 
 
 def _poll_agent_ids(agent_ids: Optional[Iterable[str]], client: Optional["LucidicAI"]) -> List[str]:
@@ -378,41 +373,55 @@ def _poll_clients(
 
 
 class Poller:
-    """Claims pull-mode jobs, runs each as a Run on ``workers`` threads, heartbeats them; see ``poll``."""
+    """Claims pull-mode jobs and calls ``handler`` for each on ``workers`` threads; see ``poll``.
+
+    Runs on any thread and installs no signal handlers: ``run()`` blocks the
+    calling thread, ``start()`` runs it on a daemon thread. ``stop()`` stops
+    claiming; the poller then waits for the handlers in flight and closes its
+    clients (``join()`` returns True once that is done). A Poller runs once.
+
+    ``handler`` gets a ``Run``, or with ``handoff=True`` the ``Job`` itself.
+    """
 
     def __init__(
         self,
-        run_case: Callable[[Run], Any],
+        handler: Callable[[Any], Any],
         agent_ids: Optional[Iterable[str]] = None,
         workers: int = DEFAULT_WORKERS,
         *,
+        handoff: bool = False,
         client: Optional["LucidicAI"] = None,
         require_base_url: bool = True,
+        claim_timeout_seconds: Optional[int] = None,
         _sleep: Optional[Callable[[float], Any]] = None,
         _clock: Callable[[], float] = time.monotonic,
-        _heartbeat_seconds: float = HEARTBEAT_SECONDS,
     ):
         if workers < 1:
             raise ValueError("workers must be at least 1")
-        self._run_case = run_case
+        # here, not at the backend: a 400 on every claim would back off forever
+        if claim_timeout_seconds is not None and not (
+                MIN_CLAIM_TIMEOUT_SECONDS <= claim_timeout_seconds <= MAX_CLAIM_TIMEOUT_SECONDS):
+            raise ValueError(f"claim_timeout_seconds must be {MIN_CLAIM_TIMEOUT_SECONDS} to "
+                             f"{MAX_CLAIM_TIMEOUT_SECONDS}, got {claim_timeout_seconds}")
+        self._claim_timeout = claim_timeout_seconds
+        self._handler = handler
+        self._handoff = handoff
+        self._ran = False
+        self._thread: Optional[threading.Thread] = None
         self._agent_ids = _poll_agent_ids(agent_ids, client)
         self._workers = workers
         self._stop = threading.Event()
         self._freed = threading.Event()
-        self._beat_stop = threading.Event()
         self._sleep = _sleep or self._stop.wait
         self._clock = _clock
-        self._heartbeat_seconds = _heartbeat_seconds
         self._lock = threading.Lock()
-        # job id -> the client that heartbeats it; None once its heartbeats stopped
-        self._jobs: Dict[str, Optional["LucidicAI"]] = {}
+        self._jobs: Set[str] = set()  # in flight
         self._failures = 0
         self._warned_dropped: set = set()
         self._no_agents_logged_at: Optional[float] = None
         self._clients = _poll_clients(self._agent_ids, client, require_base_url)
         self._claimer = next(iter(self._clients.values()))
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="lucidic-poller")
-        self._beat = threading.Thread(target=self._heartbeat_loop, name="lucidic-poller-heartbeat", daemon=True)
 
     @property
     def base_url(self) -> str:
@@ -423,10 +432,32 @@ class Poller:
         self._stop.set()
         self._freed.set()
 
+    def start(self) -> None:
+        """``run()`` on a daemon thread named ``lucidic-poller``; then ``stop()`` and ``join()``."""
+        self._mark_ran()
+        self._thread = threading.Thread(target=self._loop, name="lucidic-poller", daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: Optional[float] = None) -> bool:
+        """Wait for a ``start()``-ed poller to drain and close. True once it has."""
+        if self._thread is None:
+            raise RuntimeError("join() needs start()")
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
     def run(self) -> None:
-        """Claim and run jobs until ``stop()``, then drain and close (``close``)."""
+        """Claim and handle jobs until ``stop()``, then drain and close (``close``). Any thread."""
+        self._mark_ran()
+        self._loop()
+
+    def _mark_ran(self) -> None:
+        with self._lock:
+            if self._ran:
+                raise RuntimeError("a Poller runs once: build a new one")
+            self._ran = True
+
+    def _loop(self) -> None:
         logger.info(f"lucidic poller polling {self.base_url} for agents {self._agent_ids} with {self._workers} workers")
-        self._beat.start()
         try:
             while not self._stop.is_set():
                 self._freed.clear()
@@ -441,14 +472,11 @@ class Poller:
             self.close()
 
     def close(self) -> None:
-        """Wait for the jobs in flight (still heartbeating them), then close the poller's clients."""
+        """Wait for the jobs in flight, then close the poller's clients."""
         with self._lock:
             in_flight = list(self._jobs)
         logger.info(f"lucidic poller draining, jobs in flight: {in_flight}")
         self._pool.shutdown(wait=True)
-        self._beat_stop.set()
-        if self._beat.is_alive():
-            self._beat.join()
         for built in self._clients.values():
             try:
                 built.close()
@@ -460,7 +488,7 @@ class Poller:
     def _claim(self, free: int) -> float:
         """Claim up to ``free`` jobs and start them. Returns the seconds to wait before the next claim."""
         try:
-            body = self._claimer._http.post(CLAIM_PATH, {"agent_ids": self._agent_ids, "max_jobs": free})
+            body = self._claimer.rollout_jobs._claim_body(self._agent_ids, free, self._claim_timeout)
             jobs = list(body["jobs"])
         except RateLimitError as e:
             return self._backoff("claim throttled (429)", e.retry_after)
@@ -480,7 +508,7 @@ class Poller:
             logger.exception("claim failed")
             return self._backoff("claim failed")
         self._failures = 0
-        for job in jobs:  # leased already: start them before reading the optional fields
+        for job in jobs:  # claimed already: start them before reading the optional fields
             self._start(job)
         try:
             self._check_served(body.get("agent_ids"))
@@ -512,83 +540,48 @@ class Poller:
                 logger.error(f"the backend serves none of the agents {self._agent_ids}: "
                              "this poller can never receive a case")
 
-    def _start(self, job: Any) -> None:
-        job_id = job.get("job_id") if isinstance(job, dict) else None
+    def _start(self, raw: Any) -> None:
+        job_id = raw.get("job_id") if isinstance(raw, dict) else None
         with self._lock:
             duplicate = job_id is None or job_id in self._jobs
         if duplicate:
-            # no id, or re-leased to us while still in flight: let the lease lapse
+            # no id, or claimed again while still in flight: let the claim lapse
             logger.error(f"job {job_id}: missing job_id or already in flight; not starting it")
             return
         try:
-            client = self._clients[_canonical(job["agent_id"])]
-            run = _run_from_payload(dict(job["payload"]), {}, client)
+            job = Job.from_dict(raw)
+            run = None if self._handoff else job.to_run(self._clients[_canonical(job.agent_id)])
         except Exception:
-            logger.exception(f"job {job_id}: cannot start it; its lease lapses and the backend re-claims the case")
+            logger.exception(f"job {job_id}: cannot start it; it returns to the queue after its claim timeout")
             return
         with self._lock:
-            self._jobs[job_id] = client
-        self._pool.submit(self._work, job_id, run)
+            self._jobs.add(job_id)
+        self._pool.submit(self._work, job, run)
 
     # ---- work ----
 
-    def _work(self, job_id: str, run: Run) -> None:
+    def _work(self, job: Job, run: Optional[Run]) -> None:
         try:
-            error: Optional[Exception] = None
+            if run is None:  # hand-off: whoever gets the job opens the session
+                try:
+                    self._handler(job)
+                except Exception:
+                    logger.exception(
+                        f"job {job.job_id}: handoff failed; the case returns to the queue after its claim timeout")
+                return
             try:
-                self._run_case(run)
-            except Exception as e:
-                logger.exception(f"job {job_id}: run_case raised")
-                error = e
+                self._handler(run)
+            except Exception:
+                logger.exception(f"job {job.job_id}: run_case raised")
             if run.session_id is None:  # None until the server opened the session
-                self._end_unopened(job_id, run, error)
+                logger.warning(
+                    f"job {job.job_id}: run_case returned without opening session {run.ids.session_id}; "
+                    f"unless something else opens it before {job.claim_expires_at}, the case returns to "
+                    "the queue after its claim timeout (up to 3 claims). Hand jobs off with handoff=True.")
         finally:
             with self._lock:
-                self._jobs.pop(job_id, None)
+                self._jobs.discard(job.job_id)
             self._freed.set()
-
-    def _end_unopened(self, job_id: str, run: Run, error: Optional[Exception]) -> None:
-        """Open and end the session of a case ``run_case`` never opened, so the case ends."""
-        if run._entered:
-            # Run.__enter__ failed (module-tools fetch or InitSession), and a Run is entered once
-            self._never_opened(job_id, error)
-            return
-        if error is None:
-            logger.error(f"job {job_id}: run_case returned without `with run:`; ending its session")
-            error = RuntimeError("run_case returned without `with run:`")
-        try:
-            with run:
-                raise error
-        except Exception as e:
-            if e is not error:
-                self._never_opened(job_id, e)
-
-    @staticmethod
-    def _never_opened(job_id: str, error: Optional[BaseException]) -> None:
-        logger.error(f"job {job_id}: its session never opened ({error!r}); no more heartbeats, so the lease "
-                     "lapses and the backend re-claims the case")
-
-    # ---- heartbeat ----
-
-    def _heartbeat_loop(self) -> None:
-        while not self._beat_stop.wait(self._heartbeat_seconds):
-            self._heartbeat_round()
-
-    def _heartbeat_round(self) -> None:
-        with self._lock:
-            jobs = [(job_id, c) for job_id, c in self._jobs.items() if c is not None]
-        for job_id, client in jobs:
-            try:
-                client._http.request("POST", f"sdk/v2/rollout-jobs/{job_id}/heartbeat", json={},
-                                     timeout=HEARTBEAT_TIMEOUT)
-                logger.debug(f"job {job_id}: heartbeat 200")
-            except (NotFoundError, ConflictError) as e:
-                logger.warning(f"job {job_id}: heartbeat {e.status_code}, no longer heartbeating it: {e}")
-                with self._lock:
-                    if job_id in self._jobs:
-                        self._jobs[job_id] = None
-            except Exception as e:
-                logger.warning(f"job {job_id}: heartbeat failed, retrying next round: {e!r}")
 
 
 def poll(
@@ -596,38 +589,50 @@ def poll(
     agent_ids: Optional[Iterable[str]] = None,
     workers: int = DEFAULT_WORKERS,
     *,
+    handoff: bool = False,
     client: Optional["LucidicAI"] = None,
     require_base_url: bool = True,
-    _heartbeat_seconds: float = HEARTBEAT_SECONDS,
+    claim_timeout_seconds: Optional[int] = None,
 ) -> None:
     """Claim pull-mode eval-run cases and call ``run_case(run)`` for each, until SIGTERM/SIGINT.
 
     The pull-mode twin of ``serve``, with the same ``run_case`` contract; it needs
-    outbound access only. Call it from the main thread.
+    outbound access only. Call it from the main thread; off it, use ``Poller``
+    (``start()``, ``stop()``, ``join()``), which installs no signal handlers.
 
     - ``agent_ids`` default to ``[client.agent_id]``. The poller builds its own
       client per agent (``run.client``), copying ``client``'s api key, base URL,
       providers, ``eval_flush_timeout`` and ``auto_end`` (else env defaults), with
       ``production=False``: errors from ``run.client`` calls raise. It closes them
       on exit, never ``client``.
-    - It claims up to the free workers (at most 10) and heartbeats the jobs in
-      flight every 30 s. Errors back off (up to 60 s; 401, 403 and a backend
-      without the pull queue retry every 60 s); it never exits on one.
-    - A case whose ``run_case`` raised or returned before ``with run:`` still gets
-      its session opened and ended. One whose session failed to open is logged and
-      left to lapse; the backend re-claims it.
-    - SIGTERM or SIGINT stops claiming, waits for the jobs in flight (still
-      heartbeating them), closes the clients and returns. A second signal force quits.
+    - It claims up to the free workers (at most 10). Errors back off (up to 60 s;
+      401, 403 and a backend without the pull queue retry every 60 s); it never
+      exits on one.
+    - ``claim_timeout_seconds`` (60 to 43200; None: the backend's 600): a claimed
+      case whose session no InitSession opens within it returns to the queue, up
+      to 3 claims. ``with run:`` opens it. The poller never opens a session itself:
+      a ``run_case`` that returns or raises before ``with run:`` gets one warning,
+      and the case returns to the queue unless another process opens it.
+    - ``handoff=True``: ``run_case(job)`` gets the ``Job``, not a Run, and should
+      return once the job is queued elsewhere (``job.to_json()`` as
+      ``LUCIDIC_RUN``, or ``lucidicai.load(payload=...)``). The poller never opens
+      or ends the session; whoever runs the job calls InitSession with its
+      ``session_id`` before ``job.claim_expires_at``. ``workers`` caps the
+      handler calls at once. A handler that raises is logged, and the case
+      returns to the queue after its claim timeout.
+    - SIGTERM or SIGINT stops claiming, waits for the jobs in flight, closes the
+      clients and returns. A second signal force quits.
     - ``require_base_url`` (default True): with no ``LUCIDIC_BASE_URL`` and no
       ``client`` with its own base URL, raise instead of polling Lucidic SaaS. SaaS
       users set the SaaS URL or pass ``require_base_url=False``.
 
     Raises (at startup):
-        ValueError: no agent id, no base URL (see above), or ``workers`` < 1.
+        ValueError: no agent id, no base URL (see above), ``workers`` < 1, or
+            ``claim_timeout_seconds`` out of range.
         RuntimeError: called off the main thread.
     """
     _require_main_thread()
-    poller = Poller(run_case, agent_ids, workers, client=client, require_base_url=require_base_url,
-                    _heartbeat_seconds=_heartbeat_seconds)
+    poller = Poller(run_case, agent_ids, workers, handoff=handoff, client=client,
+                    require_base_url=require_base_url, claim_timeout_seconds=claim_timeout_seconds)
     with _drain_on_signal(poller.stop):  # also around the drain, so a second signal force quits it
         poller.run()

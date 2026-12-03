@@ -137,7 +137,7 @@ Start an eval run without a `webhook_url` and it runs in pull mode: Lucidic
 queues the cases and `lucidicai.poll` claims them. The poller needs outbound
 access only, so it suits a runner behind a firewall, on SaaS and on a
 self-hosted (BYOC) Lucidic alike. Push mode (a `webhook_url` and `serve`) stays
-available. The backend needs a release with the pull queue (LUC-1279).
+available. The backend needs a release with the pull queue (see Releasing).
 
 ```python
 import lucidicai as lucidic
@@ -151,9 +151,24 @@ def run_case(run: lucidic.Run):  # the same run_case as for serve
 lucidic.poll(run_case, workers=4, client=client)  # polls for client.agent_id
 ```
 
+There are three kinds of run. Each without a `webhook_url` runs in pull mode:
+
 ```python
-run = client.datasets.start_run(dataset_id, repeats=3)   # no webhook_url: pull mode
+run = client.datasets.start_run(dataset_id)                       # every case, repeats 3
+run = client.datasets.start_run(dataset_id, item_ids=[id1, id2])  # chosen items
+run = client.agents.start_run(agent_id, [                         # one-offs, repeats 1
+    {"input": {"question": "What changed in v2?"}},
+    {"input": "ping", "expected_output": "pong", "name": "smoke"},  # only input is required
+])
 ```
+
+`agents.start_run` saves the inputs as new items of the agent's "Ad-hoc runs"
+Dataset (created on first use) and runs just those: `run.item_ids` are the new
+items, in input order, and `run.dataset_id` is that Dataset, so
+`client.datasets.runs(run.dataset_id)` lists the runs. One-off cases are
+ungraded, and the run completes when their sessions end, unless the "Ad-hoc
+runs" Dataset has a fallback evaluator. Cancel any run with
+`client.evosims.cancel(run.evosim_id)`.
 
 A run started without a `webhook_url` logs a warning: its cases wait for a
 poller and fail as never delivered at the deadline. `EvalRun` and `EvoSim` carry
@@ -169,24 +184,87 @@ poller and fail as never delivered at the deadline. `EvalRun` and `EvoSim` carry
   `production=False`, so a failed session start is reported instead of hidden, and
   errors from `run.client` calls inside `run_case` (evals, prompts, events) raise
   instead of being logged. The poller closes them on exit, never the passed client.
-- It claims up to the number of free workers (at most 10), heartbeats every job in
-  flight every 30 s, and backs off on errors (up to 60 s; 401, 403 and a backend
-  without the pull queue retry every 60 s). It never exits on an error.
-- A case whose `run_case` raised or returned before `with run:` still has its
-  session opened and ended. If the session fails to open, the case is logged and
-  its lease lapses, so the backend claims it again.
+- It claims up to the number of free workers (at most 10) and backs off on errors
+  (up to 60 s; 401, 403 and a backend without the pull queue retry every 60 s).
+  It never exits on an error.
 - `poll` requires a base URL: with neither `LUCIDIC_BASE_URL` nor a client with
   its own `base_url` it raises at startup instead of polling Lucidic SaaS. On SaaS,
   set `LUCIDIC_BASE_URL=https://backend.lucidic.ai/api` or pass
   `require_base_url=False`.
-- Call it from the main thread. SIGTERM or SIGINT stops claiming, waits for the
-  jobs in flight (still heartbeating them), closes the clients and returns. A
-  second signal force quits.
+- Call `poll` from the main thread. SIGTERM or SIGINT stops claiming, waits for
+  the jobs in flight, closes the clients and returns. A second signal force quits.
+
+**The claim timeout.** There are no heartbeats. A claimed case must have its
+session opened (an InitSession with the job's `session_id`; `with run:` sends
+it) before `claim_expires_at`, the claim time plus `claim_timeout_seconds`
+(default 600, so 10 min; 60 s to 12 h). Otherwise the case returns to the
+queue. A case is claimed at most 3 times; if the third claim also lapses, it
+fails as never delivered. Once its session is open, the case runs like any
+session until the session ends or the repeat deadline passes, and is never
+claimed again. The poller never opens a session itself: a `run_case` that
+returns or raises before `with run:` gets one warning, and its case returns to
+the queue unless something else opens the session. A runner killed mid-case
+holds its window slot until the repeat deadline, so keep
+`repeat_deadline_seconds` close to your longest case. Pick a claim timeout
+above your worst gap from claim to session start:
+
+```python
+lucidic.poll(run_case, client=client, claim_timeout_seconds=1800)
+```
+
+**A `Poller` on any thread.** `poll` installs signal handlers, so it needs the
+main thread. Elsewhere, for example inside a web server, use `Poller`, which
+takes the same arguments and installs none:
+
+```python
+p = lucidic.Poller(run_case, client=client)
+p.start()       # polls on a daemon thread named lucidic-poller
+...
+p.stop()        # stop claiming; never blocks
+p.join()        # True once the jobs in flight are done and the clients closed
+```
+
+`p.run()` blocks the calling thread instead of `start()`. A Poller runs once.
+
+**Hand-off.** With `handoff=True` the handler gets the claimed `Job`, not a
+`Run`, and should return once the job is queued elsewhere: a task queue, a
+Kubernetes Job, a subprocess. The poller never opens or ends the session, and
+`workers` caps the handler calls at once. If the handler raises, the error is
+logged and the case returns to the queue after its claim timeout.
+
+```python
+import os
+import subprocess
+
+def hand_off(job: lucidic.Job):
+    env = {**os.environ, "LUCIDIC_RUN": job.to_json()}
+    subprocess.Popen(["python", "lucidic_entry.py"], env=env)  # runs load() and with run:
+
+lucidic.poll(hand_off, client=client, handoff=True)
+```
+
+The process that runs the job calls `lucidic.load()` (it reads `LUCIDIC_RUN`)
+or `lucidic.load(payload=job_json)`, then `with run:`. It must open the
+session before `job.claim_expires_at`. The Run's own client uses the job's
+agent; if you pass a client for another agent, `with run:` warns, because that
+InitSession will not start the case.
+
+An agent not written in Python takes the same steps over HTTP. With
+`Authorization: Api-Key <key>` (any key of the org with `session:write`):
+
+1. `POST {base}/initsession` with
+   `{"agent_id": job.agent_id, "session_id": job.session_id, "current_time": <ISO-8601 now>}`
+   plus `datasetitem_id`, `experiment_id` and `checkpoint_id` from `job.payload`
+   when set. The case input is `job.payload["input"]`.
+2. Run the case, reporting events to that session.
+3. `PUT {base}/updatesession` with
+   `{"session_id": job.session_id, "is_finished": true, "current_time": <ISO-8601 now>}`.
 
 ## Releasing
 
-Release a 4.1.x only after the backend with the pull queue is deployed, and after
-`tests/e2e/test_poll_live.py` passes against the backend conformance stack: in
+Release a 4.2.x only against a backend with the pull queue without heartbeats
+(LUC-1449) and one-off runs (LUC-1451), and only
+after `tests/e2e/test_poll_live.py` passes against the backend conformance stack: in
 AnalyticsAPIBackend, `docker compose -f docker-compose.conformance.yml -p conformance up -d --wait`,
 then `manage.py upgrade` and the conformance bootstrap for an API key (see
 `smoke_tests/conformance.py`), then here

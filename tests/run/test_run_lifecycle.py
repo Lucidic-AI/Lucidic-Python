@@ -2,6 +2,7 @@
 import contextvars
 import dataclasses
 import json
+import logging
 import time
 
 import httpx
@@ -245,3 +246,61 @@ def test_a_child_of_an_open_run_waits_for_its_own_emits(run, backend, monkeypatc
     # the child's wait, then the parent's end(); both for the one session
     assert flushes == [SESSION_ID, SESSION_ID]
     assert _ended(backend) == [True]
+
+
+# ==================== the case's agent ====================
+
+OTHER_AGENT = "bbbb2222-0000-0000-0000-000000000000"
+
+
+def _job_run(agent_id, client=None):
+    return lucidic.load(payload=full_payload(_lucidic={"agent_id": agent_id}), client=client)
+
+
+def _mismatch(caplog):
+    return [r for r in caplog.records if "InitSession will not start the case" in r.getMessage()]
+
+
+def test_agent_mismatch_warns_before_initsession(client, backend, caplog):
+    with caplog.at_level(logging.WARNING, logger="Lucidic"):
+        with _job_run(OTHER_AGENT, client):
+            pass
+    [warning] = _mismatch(caplog)
+    message = warning.getMessage()
+    assert SESSION_ID in message and OTHER_AGENT in message and AGENT_ID in message
+    assert "claim timeout" in message
+    assert backend["initsession"].call_count == 1   # a warning, not a refusal
+
+
+@pytest.mark.asyncio
+async def test_async_agent_mismatch_warns(client, backend, caplog):
+    with caplog.at_level(logging.WARNING, logger="Lucidic"):
+        async with _job_run(OTHER_AGENT, client):
+            pass
+    assert len(_mismatch(caplog)) == 1 and backend["initsession"].call_count == 1
+
+
+@pytest.mark.parametrize("agent_id", [AGENT_ID.upper(), None], ids=["same", "unknown"])
+def test_no_warning_when_agents_match_or_unknown(client, backend, caplog, agent_id):
+    with caplog.at_level(logging.WARNING, logger="Lucidic"):
+        with _job_run(agent_id, client):
+            pass
+    assert _mismatch(caplog) == [] and backend["initsession"].call_count == 1
+
+
+def test_own_client_takes_the_jobs_agent_id(backend, monkeypatch, caplog):
+    monkeypatch.setenv("LUCIDIC_API_KEY", "test-key")
+    monkeypatch.setenv("LUCIDIC_AGENT_ID", OTHER_AGENT)
+    run = _job_run(AGENT_ID)
+    assert run.client.agent_id == AGENT_ID
+    with caplog.at_level(logging.WARNING, logger="Lucidic"):
+        with run:
+            pass
+    assert json.loads(backend["initsession"].calls.last.request.content)["agent_id"] == AGENT_ID
+    assert _mismatch(caplog) == []
+
+
+def test_to_json_keeps_agent_id():
+    run = _job_run(AGENT_ID)
+    assert json.loads(run.to_json())["_lucidic"]["agent_id"] == AGENT_ID
+    assert lucidic.load(payload=run.to_json())._agent_id == AGENT_ID

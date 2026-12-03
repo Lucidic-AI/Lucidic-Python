@@ -23,7 +23,6 @@ from .conftest import AGENT_ID, CHECKPOINT_ID, EVAL_RUN_ID, EXPERIMENT_ID, ITEM_
 JOB_ID = "10b10b10-0000-4000-8000-000000000001"
 OTHER_JOB = "10b10b10-0000-4000-8000-000000000002"
 OTHER_AGENT = "bbbb2222-0000-0000-0000-000000000000"
-HEARTBEAT = f"/sdk/v2/rollout-jobs/{JOB_ID}/heartbeat"
 
 
 def job(job_id=JOB_ID, agent_id=AGENT_ID, **payload):
@@ -67,12 +66,6 @@ def wait_until(condition, timeout=5.0):
 @pytest.fixture
 def claim(backend):
     return backend.post(f"/{CLAIM_PATH}", name="claim")
-
-
-@pytest.fixture
-def heartbeat(backend):
-    return backend.post(HEARTBEAT, name="heartbeat").mock(
-        return_value=httpx.Response(200, json={"job_id": JOB_ID, "status": "RUNNING"}))
 
 
 @pytest.fixture
@@ -158,26 +151,12 @@ def test_it_claims_at_most_ten_and_waits_poll_after_seconds(make_poller, claim):
     assert poller.sleeps == [7, 3]   # 0: claim again at once
 
 
-def test_heartbeats_while_a_job_runs_and_stop_on_409(make_poller, claim, heartbeat):
-    claim.side_effect = replies(claim_reply(job()))
-    heartbeat.mock(side_effect=[httpx.Response(200, json={}), error(409)])
-    release = threading.Event()
-
-    def run_case(run):
-        with run:
-            release.wait(5)
-
-    poller = make_poller(run_case, _heartbeat_seconds=0.01)
-    with running(poller):
-        wait_until(lambda: heartbeat.call_count == 2)
-        time.sleep(0.1)
-        assert heartbeat.call_count == 2   # no more after the 409
-        release.set()
-    assert heartbeat.calls[0].request.extensions["timeout"]["read"] == 5
+def not_opened(caplog):
+    return [r for r in caplog.records if r.levelno == logging.WARNING and "without opening session" in r.getMessage()]
 
 
 @pytest.mark.parametrize("returns", [False, True], ids=["raises", "returns"])
-def test_run_case_that_never_enters_still_opens_and_ends_the_session(make_poller, claim, backend, caplog, returns):
+def test_run_case_that_never_opens_the_session_is_left_alone(make_poller, claim, backend, caplog, returns):
     claim.side_effect = replies(claim_reply(job()))
 
     def run_case(run):
@@ -185,20 +164,19 @@ def test_run_case_that_never_enters_still_opens_and_ends_the_session(make_poller
             raise RuntimeError("boom before with run")
 
     poller = make_poller(run_case, stop_after=1)
-    with caplog.at_level(logging.ERROR, logger="lucidicai.runner"):
+    with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
         poller.run()
 
-    assert backend["initsession"].call_count == 1
-    assert json.loads(backend["initsession"].calls[0].request.content)["session_id"] == SESSION_ID
-    assert backend["updatesession"].call_count == 1
-    if returns:
-        assert any("returned without `with run:`" in r.getMessage() and JOB_ID in r.getMessage()
-                   for r in caplog.records)
+    assert backend["initsession"].call_count == 0 and backend["updatesession"].call_count == 0
+    [warning] = not_opened(caplog)
+    message = warning.getMessage()
+    assert JOB_ID in message and SESSION_ID in message and "claim timeout" in message
+    assert "2026-11-11T00:02:00+00:00" in message   # the job's claim_expires_at
 
 
 @pytest.mark.parametrize("route,status", [("tools", 500), ("initsession", 400), ("initsession", 500)])
 def test_an_error_entering_the_run_is_logged_and_the_job_dropped(
-        make_poller, claim, backend, heartbeat, caplog, route, status):
+        make_poller, claim, backend, caplog, route, status):
     backend[route].mock(return_value=error(status))
     claim.side_effect = replies(claim_reply(job()))
 
@@ -214,28 +192,28 @@ def test_an_error_entering_the_run_is_logged_and_the_job_dropped(
         first_sleep(seconds)
 
     poller._sleep = sleep
-    with caplog.at_level(logging.ERROR, logger="lucidicai.runner"):
+    with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
         poller.run()
 
     assert claim.call_count == 2   # kept polling
-    never = [r for r in caplog.records if "never opened" in r.getMessage()]
-    assert never and never[0].levelno == logging.ERROR and JOB_ID in never[0].getMessage()
-    poller._heartbeat_round()
-    assert heartbeat.call_count == 0
+    assert any(r.levelno == logging.ERROR and "run_case raised" in r.getMessage() for r in caplog.records)
+    [warning] = not_opened(caplog)
+    assert JOB_ID in warning.getMessage()
+    assert backend["updatesession"].call_count == 0
 
 
 def test_poller_clients_are_never_production(make_poller, monkeypatch, claim, backend, caplog):
     monkeypatch.setenv("LUCIDIC_PRODUCTION", "true")
     prod = LucidicAI(api_key="test-key", agent_id=AGENT_ID, production=True)
     try:
-        poller = make_poller(client=prod, stop_after=1)
+        poller = make_poller(lambda run: run.__enter__(), client=prod, stop_after=1)
         assert all(c._production is False for c in poller._clients.values())
         backend["initsession"].mock(return_value=error(500))
         claim.side_effect = replies(claim_reply(job()))
-        poller._run_case = lambda run: run.__enter__()
-        with caplog.at_level(logging.ERROR, logger="lucidicai.runner"):
+        with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
             poller.run()
-        assert any("never opened" in r.getMessage() for r in caplog.records)
+        assert backend["initsession"].call_count == 1
+        assert not_opened(caplog)
     finally:
         prod.close(eval_flush_timeout=0)
 
@@ -278,6 +256,24 @@ def test_claim_404_says_the_backend_needs_the_pull_queue(make_poller, claim, cap
 
     assert poller.sleeps == [60, 60]
     assert sum(NO_PULL_QUEUE in r.getMessage() for r in caplog.records) == 2
+    assert "LUC-" not in NO_PULL_QUEUE and "upgrade the Lucidic backend" in NO_PULL_QUEUE
+
+
+def test_claim_timeout_is_sent_and_omitted_when_none(make_poller, claim):
+    claim.side_effect = replies(claim_reply())
+    make_poller(stop_after=1).run()
+    make_poller(stop_after=1, claim_timeout_seconds=60).run()
+
+    first, second = (json.loads(c.request.content) for c in claim.calls)
+    assert "claim_timeout_seconds" not in first
+    assert second["claim_timeout_seconds"] == 60
+
+
+@pytest.mark.parametrize("seconds", [59, 43201])
+def test_claim_timeout_out_of_range_raises_at_construction(client, claim, seconds):
+    with pytest.raises(ValueError, match="claim_timeout_seconds"):
+        Poller(lambda run: None, client=client, claim_timeout_seconds=seconds)
+    assert claim.call_count == 0
 
 
 def test_validation_error_and_a_plain_value_error_are_logged_and_backed_off(make_poller, claim, caplog):
@@ -302,7 +298,7 @@ def test_validation_error_and_a_plain_value_error_are_logged_and_backed_off(make
 
 
 @pytest.mark.parametrize("extra", [{"poll_after_seconds": None}, {"agent_ids": 7}], ids=["null-delay", "bad-agents"])
-def test_a_bad_optional_field_still_runs_the_leased_jobs(make_poller, claim, extra):
+def test_a_bad_optional_field_still_runs_the_claimed_jobs(make_poller, claim, extra):
     body = {"jobs": [job()], "poll_after_seconds": 3, "agent_ids": [AGENT_ID], **extra}
     claim.side_effect = replies(httpx.Response(200, json=body))
     ran = []
@@ -357,32 +353,6 @@ def test_dropped_agents_warn_once_each_and_none_served_errors_once_a_minute(make
     assert [OTHER_AGENT in r.getMessage() for r in dropped] == [True, False]   # OTHER once, then AGENT once
     assert sum(r.levelno == logging.ERROR and "never receive a case" in r.getMessage()
                for r in caplog.records) == 2   # at clock 0 and 61, not 30
-
-
-# ==================== heartbeats ====================
-
-def test_heartbeat_404_drops_only_that_job_and_errors_keep_the_thread_alive(make_poller, client, backend, heartbeat):
-    poller = make_poller()
-    built = poller._claimer
-    other = backend.post(f"/sdk/v2/rollout-jobs/{OTHER_JOB}/heartbeat").mock(return_value=error(404))
-    poller._jobs.update({JOB_ID: built, OTHER_JOB: built})
-
-    poller._heartbeat_round()
-    assert poller._jobs == {JOB_ID: built, OTHER_JOB: None}
-    assert heartbeat.calls.last.request.extensions["timeout"] == {
-        "connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
-
-    heartbeat.mock(side_effect=httpx.ConnectError("down"))
-    poller._heartbeat_seconds = 0.01
-    poller._beat.start()
-    wait_until(lambda: heartbeat.call_count >= 4)
-    assert poller._beat.is_alive() and poller._jobs[JOB_ID] is built
-    heartbeat.mock(side_effect=ValueError("a bug"))
-    count = heartbeat.call_count
-    wait_until(lambda: heartbeat.call_count >= count + 2)
-    assert poller._beat.is_alive() and other.call_count == 1
-    poller._jobs.clear()
-    poller.close()
 
 
 # ==================== startup ====================
@@ -488,26 +458,127 @@ def test_module_level_mockable_tools_sync_for_every_agent(claim, backend, monkey
 
 # ==================== signals ====================
 
-def test_sigterm_drains_the_job_heartbeating_it_and_poll_returns(client, claim, heartbeat, caplog):
+def test_sigterm_drains_the_job_and_poll_returns(client, claim, caplog):
     claim.side_effect = replies(claim_reply(job()))
     finished = []
-    beats = {}
 
     def run_case(run):
         with run:
             os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(0.1)
-            beats["at_signal"] = heartbeat.call_count
             time.sleep(0.3)
             finished.append(run.ids.session_id)
 
     with caplog.at_level(logging.INFO, logger="lucidicai.runner"):
-        lucidic.poll(run_case, workers=1, client=client, _heartbeat_seconds=0.02)
+        lucidic.poll(run_case, workers=1, client=client)
 
     assert finished == [SESSION_ID]
     assert claim.call_count == 1   # no claim after the signal
-    assert heartbeat.call_count > beats["at_signal"]   # heartbeats went on during the drain
     assert any("draining" in r.getMessage() and JOB_ID in r.getMessage() for r in caplog.records)
+
+
+# ==================== any thread ====================
+
+def test_poller_on_a_worker_thread_start_stop_join(make_poller, claim, backend):
+    claim.side_effect = replies(claim_reply(job()))
+    done = []
+    poller = make_poller(lambda run: (enter(run), done.append(run.session_id)))
+    before = signal.getsignal(signal.SIGTERM)
+    starter = threading.Thread(target=poller.start)
+    starter.start()
+    starter.join(5)
+    wait_until(lambda: done)
+    assert poller._thread.name == "lucidic-poller" and poller._thread.daemon
+    poller.stop()
+
+    assert poller.join(5) is True
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert done == [SESSION_ID]
+    assert backend["initsession"].call_count == 1 and backend["updatesession"].call_count == 1
+
+
+def test_start_twice_raises(make_poller, claim):
+    claim.side_effect = replies()
+    poller = make_poller()
+    poller.start()
+    with pytest.raises(RuntimeError, match="runs once"):
+        poller.start()
+    with pytest.raises(RuntimeError, match="runs once"):
+        poller.run()
+    poller.stop()
+    assert poller.join(5) is True
+
+
+def test_join_before_start_raises(make_poller):
+    with pytest.raises(RuntimeError, match="start"):
+        make_poller().join()
+
+
+# ==================== hand-off ====================
+
+def _after_each_job(poller):
+    """Wait for the in-flight jobs before each sleep, so the next claim sees the freed slots."""
+    first_sleep = poller._sleep
+
+    def sleep(seconds):
+        wait_until(lambda: not poller._jobs)
+        first_sleep(seconds)
+
+    poller._sleep = sleep
+
+
+def test_handoff_gets_a_job_and_never_touches_the_session(make_poller, claim, backend):
+    claim.side_effect = replies(claim_reply(job(temperature=0.2)))
+    got = []
+    poller = make_poller(got.append, stop_after=2, workers=2, handoff=True)
+    _after_each_job(poller)
+    poller.run()
+
+    [handed] = got
+    assert isinstance(handed, lucidic.Job)
+    assert (handed.job_id, handed.session_id, handed.agent_id) == (JOB_ID, SESSION_ID, AGENT_ID)
+    assert (handed.module_key, handed.rollout, handed.claim_expires_at) == (
+        "eval_run", 0, "2026-11-11T00:02:00+00:00")
+    assert handed.payload == full_payload(temperature=0.2)
+    assert handed.extra["evosim_id"] == "e1e1e1e1-0000-0000-0000-000000000000"
+    assert backend["initsession"].call_count == 0 and backend["updatesession"].call_count == 0
+    assert backend["tools"].call_count == 0
+    assert [json.loads(c.request.content)["max_jobs"] for c in claim.calls] == [2, 2]   # the slot freed
+
+
+def test_handoff_error_is_logged_and_polling_continues(make_poller, claim, backend, caplog):
+    claim.side_effect = replies(claim_reply(job()))
+
+    def handler(handed):
+        raise RuntimeError("queue down")
+
+    poller = make_poller(handler, stop_after=2, handoff=True)
+    _after_each_job(poller)
+    with caplog.at_level(logging.WARNING, logger="lucidicai.runner"):
+        poller.run()
+
+    assert claim.call_count == 2
+    [failed] = [r for r in caplog.records if "handoff failed" in r.getMessage()]
+    assert failed.levelno == logging.ERROR and JOB_ID in failed.getMessage() and failed.exc_info
+    assert not not_opened(caplog)
+    assert backend["initsession"].call_count == 0
+
+
+def test_poll_passes_handoff_through(client, claim, backend):
+    claim.side_effect = replies(claim_reply(job()))
+    got = []
+
+    def handler(handed):
+        got.append(handed)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    lucidic.poll(handler, workers=1, client=client, handoff=True)
+
+    assert [type(h) for h in got] == [lucidic.Job]
+    assert backend["initsession"].call_count == 0
+
+
+def test_poller_is_exported():
+    assert lucidic.Poller is Poller
 
 
 # ==================== start_run, train, models ====================

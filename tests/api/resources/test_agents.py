@@ -11,6 +11,7 @@ import respx
 
 from lucidicai.api.models.agent import Agent, AgentToolCatalog, CatalogTool
 from lucidicai.api.resources.agents import AgentsResource
+from lucidicai.api.resources.evosim import PULL_DELIVERY_WARNING
 from lucidicai.core.errors import InsufficientScopeError, NotFoundError, ValidationError
 
 _BASE = "https://stub.lucidic.test"
@@ -226,3 +227,88 @@ class TestAsyncWrite:
         respx.put(f"{_AGENTS}/a1").mock(return_value=httpx.Response(200, json=_agent(1)))
         a = await agents.aupdate("a1", icon="star")
         assert a.agent_id == "a1"
+
+
+# ==================== one-off runs ====================
+
+_INPUTS = [{"input": {"q": "one"}}, {"input": "two", "expected_output": "2", "name": "second"}]
+
+
+def _adhoc_run(**over):
+    d = {
+        "eval_run_id": "er1", "experiment_id": "ex1", "evosim_id": "ev1", "tmi_id": "tmi1",
+        "dataset_id": "ds-adhoc", "world_id": None, "role": "baseline", "repeats": 1,
+        "checkpoint_id": None, "window": 10, "repeat_deadline_seconds": 1800,
+        "case_count": 2, "session_count": 2, "status": "running", "delivery": "pull",
+        "item_ids": ["i1", "i2"],
+    }
+    d.update(over)
+    return d
+
+
+def _sent(route):
+    body = json.loads(route.calls.last.request.read())
+    body.pop("current_time")  # the transport stamps every POST
+    return body
+
+
+class TestStartRun:
+    @respx.mock
+    def test_path_and_minimal_body_omit_none(self, agents):
+        route = respx.post(f"{_AGENTS}/a1/runs").mock(
+            return_value=httpx.Response(202, json=_adhoc_run()))
+        run = agents.start_run("a1", iter(_INPUTS))
+        assert _sent(route) == {"inputs": _INPUTS}
+        assert run.item_ids == ["i1", "i2"] and run.dataset_id == "ds-adhoc"
+        assert run.status == "running" and run.extra == {}
+
+    @respx.mock
+    def test_every_option_sent_by_name(self, agents):
+        route = respx.post(f"{_AGENTS}/a1/runs").mock(
+            return_value=httpx.Response(202, json=_adhoc_run()))
+        agents.start_run(
+            "a1", _INPUTS, webhook_url="https://runner.test/hook", repeats=2, role="candidate",
+            checkpoint_id="cp1", window=3, repeat_deadline_seconds=600)
+        assert _sent(route) == {
+            "inputs": _INPUTS, "webhook_url": "https://runner.test/hook", "repeats": 2,
+            "role": "candidate", "checkpoint_id": "cp1", "window": 3,
+            "repeat_deadline_seconds": 600,
+        }
+
+    @respx.mock
+    def test_pull_run_warns(self, agents, caplog):
+        respx.post(f"{_AGENTS}/a1/runs").mock(return_value=httpx.Response(202, json=_adhoc_run()))
+        agents.start_run("a1", _INPUTS)
+        assert PULL_DELIVERY_WARNING in [r.getMessage() for r in caplog.records]
+
+    @respx.mock
+    def test_400_raises_validation_error(self, agents):
+        respx.post(f"{_AGENTS}/a1/runs").mock(return_value=httpx.Response(400, json={
+            "error": "Validation failed", "details": {"inputs": {"0": {"input": ["required"]}}}}))
+        with pytest.raises(ValidationError):
+            agents.start_run("a1", [{"name": "no input"}])
+
+    @respx.mock
+    def test_unknown_agent_404(self, agents):
+        respx.post(f"{_AGENTS}/missing/runs").mock(
+            return_value=httpx.Response(404, json={"error": "not found"}))
+        with pytest.raises(NotFoundError):
+            agents.start_run("missing", _INPUTS)
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_astart_run_matches_sync(self, agents, caplog):
+        route = respx.post(f"{_AGENTS}/a1/runs").mock(
+            return_value=httpx.Response(202, json=_adhoc_run()))
+        run = await agents.astart_run("a1", _INPUTS, repeats=2)
+        assert _sent(route) == {"inputs": _INPUTS, "repeats": 2}
+        assert run.item_ids == ["i1", "i2"]
+        assert PULL_DELIVERY_WARNING in [r.getMessage() for r in caplog.records]
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_astart_run_400_raises_validation_error(self, agents):
+        respx.post(f"{_AGENTS}/a1/runs").mock(
+            return_value=httpx.Response(400, json={"error": "inputs: this list may not be empty"}))
+        with pytest.raises(ValidationError):
+            await agents.astart_run("a1", [])

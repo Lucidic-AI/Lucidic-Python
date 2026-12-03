@@ -5,6 +5,7 @@ from .evaluator import Evaluator
 from .experiment import Experiment
 from .project import Project
 from .prompt import PromptInfo, PromptVersion
+from .rollout_job import Job
 from .session import (
     EvalResult,
     Event,
@@ -23,6 +24,7 @@ __all__ = [
     "CatalogTool",
     "Evaluator",
     "Experiment",
+    "Job",
     "Project",
     "PromptInfo",
     "PromptVersion",

@@ -63,7 +63,7 @@ from .core.errors import (
 from .sdk.training_modules import TrainingModulesResource
 
 # Typed response-model base
-from .api.models import APIModel, CursorPage
+from .api.models import APIModel, CursorPage, Job
 
 # Prompt object
 from .api.resources.prompt import Prompt
@@ -90,10 +90,10 @@ from . import webhook
 from .run import Run, RunIds, RunTools, load
 
 # Eval-run runners: webhook (push) and poller (pull)
-from .runner import MemoryDedupe, Runner, poll, serve
+from .runner import MemoryDedupe, Poller, Runner, poll, serve
 
 # Version
-__version__ = "4.1.0"
+__version__ = "4.2.0"
 
 # All exports
 __all__ = [
@@ -168,6 +168,8 @@ __all__ = [
     "serve",
     # Poller (pull mode)
     "poll",
+    "Poller",
+    "Job",
     # Version
     "__version__",
 ]
