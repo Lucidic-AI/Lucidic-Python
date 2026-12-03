@@ -179,7 +179,8 @@ class EvalRun(APIModel):
     """An eval run — one start of a Dataset's cases (all, or the chosen ones) sent to
     the agent ``repeats`` times, then graded and frozen. Either a ``baseline`` or a
     ``candidate`` (one try of an improved version). Returned by
-    ``client.datasets.start_run`` and ``runs``.
+    ``client.datasets.start_run``, ``client.agents.start_run`` (one-off inputs) and
+    ``runs``.
 
     The start response carries the run's ids and settings with ``status="running"``;
     a ``runs`` row adds ``created_at`` and, once complete, the compact frozen
@@ -215,6 +216,8 @@ class EvalRun(APIModel):
     queued: Optional[int] = None
     claimed: Optional[int] = None
     oldest_queued_seconds: Optional[int] = None
+    # client.agents.start_run only: the created one-off items, in input order
+    item_ids: Optional[List[str]] = None
 
     @property
     def is_terminal(self) -> bool:

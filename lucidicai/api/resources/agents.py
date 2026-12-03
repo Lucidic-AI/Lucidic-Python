@@ -1,9 +1,10 @@
 """client.agents — agent reads + writes.
 
-Read the org's agents (``list`` / ``get`` / ``tool_catalog``) and provision them
-(``create`` / ``update``). ``create`` is the SDK-first bootstrap —
-a client needs only an api_key to construct, so ``client.agents.create(...)``
-can mint an org's first agent purely from code. There is no ``delete`` (that
+Read the org's agents (``list`` / ``get`` / ``tool_catalog``), provision them
+(``create`` / ``update``) and run one-off inputs against one (``start_run``).
+``create`` is the SDK-first bootstrap — a client needs only an api_key to
+construct, so ``client.agents.create(...)`` can mint an org's first agent
+purely from code. There is no ``delete`` (that
 cascades to every session/event/tool/prompt under the agent — dashboard-only).
 
 Both reads and writes are data-bearing, so — unlike the telemetry resources —
@@ -12,12 +13,15 @@ they do NOT swallow errors in production: a failure raises the typed
 ``InsufficientScopeError``, ``ValidationError``, …). Every method has an
 ``a``-prefixed async sibling.
 """
-from typing import Any, AsyncIterator, Dict, Iterator, Optional
+from typing import Any, AsyncIterator, Dict, Iterable, Iterator, Mapping, Optional
 
 from ..client import HttpClient
 from ..models.agent import Agent, AgentToolCatalog
 from ..models.base import CursorPage
+from ..models.dataset import EvalRun
 from ..pagination import apaginate, paginate
+from .dataset import DatasetResource
+from .evosim import warn_if_pull
 
 _AGENTS = "sdk/v2/agents"
 
@@ -155,6 +159,67 @@ class AgentsResource:
         if project_id is not None:
             body["project_id"] = project_id
         return body
+
+    # ==================== one-off runs ====================
+
+    def start_run(
+        self, agent_id: str, inputs: Iterable[Mapping[str, Any]], *,
+        webhook_url: Optional[str] = None, repeats: Optional[int] = None,
+        role: Optional[str] = None, checkpoint_id: Optional[str] = None,
+        window: Optional[int] = None, repeat_deadline_seconds: Optional[int] = None,
+    ) -> EvalRun:
+        """Run one-off inputs against an agent (POST /sdk/v2/agents/{id}/runs; needs
+        ``evosim:run``). ``inputs`` is a list of ``{"input": ..., "expected_output":
+        ..., "name": ...}`` (only ``input`` is required; 1–1000 of them), sent as
+        given. The backend saves them as new items of the agent's "Ad-hoc runs"
+        Dataset, in order, and starts an eval run on just those items; the returned
+        run's ``item_ids`` are the created items and ``dataset_id`` is that Dataset.
+
+        The three kinds of run: ``client.datasets.start_run(ds)`` runs every case,
+        ``client.datasets.start_run(ds, item_ids=[...])`` the chosen items, and this
+        method one-offs. ``repeats`` defaults to 1 here (1–10); the other options and
+        their defaults are ``datasets.start_run``'s. One-off cases are ungraded unless
+        the "Ad-hoc runs" Dataset has a fallback evaluator. List the runs with
+        ``client.datasets.runs(run.dataset_id)``; cancel one with
+        ``client.evosims.cancel(run.evosim_id)``.
+
+        Raises ``ValidationError`` (bad ``inputs`` or an option out of range, over
+        1000 sessions, inputs over 1 MB, the agent's own Dataset already named
+        "Ad-hoc runs"), ``NotFoundError`` (agent not visible to the key),
+        ``InsufficientScopeError``, ``RateLimitError`` or ``ServiceUnavailableError``
+        (503, the workflow didn't start), as ``datasets.start_run`` does. Needs a
+        backend with one-off runs."""
+        run = EvalRun.from_dict(self.http.post(
+            f"{_AGENTS}/{agent_id}/runs",
+            self._run_body(inputs, webhook_url, repeats, role, checkpoint_id, window,
+                           repeat_deadline_seconds),
+        ))
+        warn_if_pull(run.delivery)
+        return run
+
+    async def astart_run(
+        self, agent_id: str, inputs: Iterable[Mapping[str, Any]], *,
+        webhook_url: Optional[str] = None, repeats: Optional[int] = None,
+        role: Optional[str] = None, checkpoint_id: Optional[str] = None,
+        window: Optional[int] = None, repeat_deadline_seconds: Optional[int] = None,
+    ) -> EvalRun:
+        """Async sibling of ``start_run``."""
+        run = EvalRun.from_dict(await self.http.apost(
+            f"{_AGENTS}/{agent_id}/runs",
+            self._run_body(inputs, webhook_url, repeats, role, checkpoint_id, window,
+                           repeat_deadline_seconds),
+        ))
+        warn_if_pull(run.delivery)
+        return run
+
+    @staticmethod
+    def _run_body(
+        inputs: Iterable[Mapping[str, Any]], webhook_url: Optional[str],
+        repeats: Optional[int], role: Optional[str], checkpoint_id: Optional[str],
+        window: Optional[int], repeat_deadline_seconds: Optional[int],
+    ) -> Dict[str, Any]:
+        return {"inputs": list(inputs), **DatasetResource._run_body(
+            webhook_url, repeats, role, checkpoint_id, None, window, repeat_deadline_seconds)}
 
     # ==================== tool catalog ====================
 

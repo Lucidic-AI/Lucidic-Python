@@ -1,5 +1,7 @@
 """The real lucidicai.poll and Poller(handoff=True) against a real backend: one pull-mode case ends COMPLETED.
 
+The hand-off test starts its run with ``client.agents.start_run`` (an inline one-off input).
+
 Skipped unless LUCIDIC_E2E_BASE_URL (e.g. http://127.0.0.1:8000/api) and
 LUCIDIC_E2E_API_KEY are set; run it against the backend conformance stack before
 each 4.2.x release (README, "Releasing"). It mirrors the backend's
@@ -64,15 +66,21 @@ def _base_env():
     return env
 
 
-def _start_pull_run(kind):
-    """A new agent with a one-case Dataset and a pull run of it: (admin, client, agent_id, run)."""
+def _start_pull_run(kind, oneoff=False):
+    """A new agent and a one-case pull run, of a Dataset or (``oneoff``) an inline
+    input: (admin, client, agent_id, run)."""
     nonce = uuid.uuid4().hex[:12]
     admin = LucidicAI(api_key=API_KEY, base_url=BASE_URL, production=False)
     agent_id = admin.agents.create(f"e2e-{kind}-{nonce}").agent_id
     client = LucidicAI(api_key=API_KEY, base_url=BASE_URL, agent_id=agent_id, production=False)
-    dataset_id = client.datasets.create(f"e2e-{kind}-{nonce}")["dataset_id"]
-    client.datasets.create_item(dataset_id, "case", {"e2e": nonce})
-    run = client.datasets.start_run(dataset_id, repeats=1, window=1, repeat_deadline_seconds=120)
+    options = dict(repeats=1, window=1, repeat_deadline_seconds=120)
+    if oneoff:
+        run = client.agents.start_run(agent_id, [{"input": {"e2e": nonce}}], **options)
+        assert len(run.item_ids) == 1
+    else:
+        dataset_id = client.datasets.create(f"e2e-{kind}-{nonce}")["dataset_id"]
+        client.datasets.create_item(dataset_id, "case", {"e2e": nonce})
+        run = client.datasets.start_run(dataset_id, **options)
     assert run.delivery == "pull"
     return admin, client, agent_id, run
 
@@ -113,7 +121,7 @@ def test_poll_completes_a_pull_case():
 
 
 def test_handoff_completes_a_pull_case():
-    admin, client, agent_id, run = _start_pull_run("handoff")
+    admin, client, agent_id, run = _start_pull_run("handoff", oneoff=True)
     children = []
 
     def hand_off(job):
