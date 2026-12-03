@@ -43,7 +43,8 @@ def load(
     The first source found wins: a webhook ``body`` (verified against
     ``signature``, the ``X-Lucidic-Signature`` value, before it is parsed),
     else ``payload``, else ``$LUCIDIC_RUN``, else ``--lucidic-run`` in
-    ``sys.argv`` (each a JSON object or a path to one). Keyword arguments then
+    ``sys.argv`` (inline JSON; ``$LUCIDIC_RUN`` and ``--lucidic-run`` may also be a path to
+    one). Keyword arguments then
     override single fields; with no source they describe the whole run (local runs).
 
     Args:
@@ -68,7 +69,7 @@ def load(
     payload = _from_source(body, signature, secret, payload)
     if payload is None and session_id is None:
         raise RunLoadError(
-            f"no run found: pass a webhook body, set {RUN_ENV_VAR}, pass {RUN_ARG} or session_id="
+            f"no run found: pass a webhook body or payload=, set {RUN_ENV_VAR}, pass {RUN_ARG} or session_id="
         )
     if not isinstance(payload, (dict, type(None))):
         raise RunPayloadError("a run must be a JSON object")

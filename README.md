@@ -263,7 +263,7 @@ An agent not written in Python takes the same steps over HTTP. With
 ## Releasing
 
 Release a 4.2.x only against a backend with the pull queue without heartbeats
-(LUC-1449) and, for `client.agents.start_run`, one-off runs (LUC-1451), and only
+(LUC-1449) and one-off runs (LUC-1451), and only
 after `tests/e2e/test_poll_live.py` passes against the backend conformance stack: in
 AnalyticsAPIBackend, `docker compose -f docker-compose.conformance.yml -p conformance up -d --wait`,
 then `manage.py upgrade` and the conformance bootstrap for an API key (see

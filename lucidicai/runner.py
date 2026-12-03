@@ -577,7 +577,7 @@ class Poller:
                 logger.warning(
                     f"job {job.job_id}: run_case returned without opening session {run.ids.session_id}; "
                     f"unless something else opens it before {job.claim_expires_at}, the case returns to "
-                    "the queue after its claim timeout (up to 3 claims)")
+                    "the queue after its claim timeout (up to 3 claims). Hand jobs off with handoff=True.")
         finally:
             with self._lock:
                 self._jobs.discard(job.job_id)
