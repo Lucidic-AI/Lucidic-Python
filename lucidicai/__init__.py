@@ -63,7 +63,7 @@ from .core.errors import (
 from .sdk.training_modules import TrainingModulesResource
 
 # Typed response-model base
-from .api.models import APIModel, CursorPage
+from .api.models import APIModel, CursorPage, Job
 
 # Prompt object
 from .api.resources.prompt import Prompt
@@ -168,6 +168,7 @@ __all__ = [
     "serve",
     # Poller (pull mode)
     "poll",
+    "Job",
     # Version
     "__version__",
 ]

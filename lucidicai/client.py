@@ -44,6 +44,7 @@ from .api.resources.evals import (
 )
 from .api.resources.evosim import EvoSimsResource
 from .api.resources.mock_call import MockCallResource
+from .api.resources.rollout_jobs import RolloutJobsResource
 from .sdk.training_modules.resource import TrainingModulesResource
 from .sdk.tools.resource import ToolsResource
 from .core.config import SDKConfig
@@ -202,6 +203,7 @@ class LucidicAI:
             "evals": EvalsResource(self._http, self._production),
             "evosims": EvoSimsResource(self._http, self._config.agent_id, self._production),
             "mock_calls": MockCallResource(self._http, self._production),
+            "rollout_jobs": RolloutJobsResource(self._http, self._config.agent_id),
         }
 
         self._resources["training_modules"] = TrainingModulesResource(client=self)
@@ -461,6 +463,15 @@ class LucidicAI:
             result = client.evosims.train("training_config.json")
         """
         return self._resources["evosims"]
+
+    @property
+    def rollout_jobs(self) -> RolloutJobsResource:
+        """Claim pull-mode eval-run cases: ``claim()`` / ``aclaim()`` return ``Job`` s.
+
+        ``lucidicai.poll`` claims and runs them for you; use this to hand cases
+        to your own queue. See ``RolloutJobsResource`` for the claim timeout.
+        """
+        return self._resources["rollout_jobs"]
 
     @property
     def mock_calls(self) -> MockCallResource:

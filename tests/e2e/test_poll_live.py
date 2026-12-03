@@ -2,7 +2,7 @@
 
 Skipped unless LUCIDIC_E2E_BASE_URL (e.g. http://127.0.0.1:8000/api) and
 LUCIDIC_E2E_API_KEY are set; run it against the backend conformance stack before
-each 4.1.x release (README, "Releasing"). It mirrors the backend's
+each 4.2.x release (README, "Releasing"). It mirrors the backend's
 smoke_tests/conformance.py pull_round_trip, with the SDK poller doing the claim.
 """
 import os
@@ -35,9 +35,9 @@ logging.getLogger("lucidicai.runner").setLevel(logging.DEBUG)
 def run_case(run):
     with run:
         print("CASE_STARTED", run.session_id, flush=True)
-        time.sleep(4)  # past a few 1 s heartbeats
+        time.sleep(4)  # still running at SIGTERM, so poll drains it
 
-lucidic.poll(run_case, [os.environ["E2E_AGENT_ID"]], workers=1, _heartbeat_seconds=1)
+lucidic.poll(run_case, [os.environ["E2E_AGENT_ID"]], workers=1, claim_timeout_seconds=60)
 print("POLL_RETURNED", flush=True)
 """
 
@@ -69,7 +69,6 @@ def test_poll_completes_a_pull_case():
     reader.start()
     try:
         _wait_for(lines, "CASE_STARTED", proc)
-        _wait_for(lines, "heartbeat 200", proc, timeout=30)
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(60) == 0, "".join(lines)
     finally:
