@@ -166,14 +166,16 @@ run = client.agents.start_run(agent_id, [                         # one-offs, re
 Dataset (created on first use) and runs just those: `run.item_ids` are the new
 items, in input order, and `run.dataset_id` is that Dataset, so
 `client.datasets.runs(run.dataset_id)` lists the runs. One-off cases are
-ungraded, and the run completes when their sessions end, unless the "Ad-hoc
-runs" Dataset has a fallback evaluator. Cancel any run with
+ungraded, and the run completes when their sessions end, unless the agent
+reports a result on its primary evaluator or the "Ad-hoc runs" Dataset has a
+fallback evaluator. Cancel any run with
 `client.evosims.cancel(run.evosim_id)`.
 
 A run started without a `webhook_url` logs a warning: its cases wait for a
 poller and fail as never delivered at the deadline. `EvalRun` and `EvoSim` carry
-`delivery` (`"pull"` or `"push"`) and the queue counts `queued`, `claimed` and
-`oldest_queued_seconds`.
+`delivery` (`"pull"` or `"push"`); the queue counts `queued`, `claimed` and
+`oldest_queued_seconds` appear on `client.datasets.runs()` rows and
+`client.evosims.get()`.
 
 - `agent_ids=` lists the agents to poll for; it defaults to `[client.agent_id]`.
   Agents the key cannot serve (another org's, or outside the key's agent binding)
@@ -202,7 +204,8 @@ queue. A case is claimed at most 3 times; if the third claim also lapses, it
 fails as never delivered. Once its session is open, the case runs like any
 session until the session ends or the repeat deadline passes, and is never
 claimed again. The poller never opens a session itself: a `run_case` that
-returns or raises before `with run:` gets one warning, and its case returns to
+returns or raises before `with run:` gets one warning (and the traceback, if it
+raised), and its case returns to
 the queue unless something else opens the session. A runner killed mid-case
 holds its window slot until the repeat deadline, so keep
 `repeat_deadline_seconds` close to your longest case. Pick a claim timeout
@@ -249,16 +252,33 @@ session before `job.claim_expires_at`. The Run's own client uses the job's
 agent; if you pass a client for another agent, `with run:` warns, because that
 InitSession will not start the case.
 
+In hand-off mode `workers` caps the handler calls, not the cases running
+downstream: the poller claims again as soon as a handler returns. To hold back
+when your downstream is full, block in the handler until it has room.
+
+**Claiming yourself.** `client.rollout_jobs.claim` is the claim call alone, with
+no threads and no signal handling, for a scheduler or an asyncio service of your
+own (`aclaim`). It returns `Job`s; work one in-process with `job.to_run(client)`
+or pass `job.to_json()` on. It returns only the jobs, so wait about 5 s
+between empty claims, as the backend's `poll_after_seconds` advises.
+
+```python
+jobs = client.rollout_jobs.claim([agent_id], max_jobs=5, claim_timeout_seconds=600)
+for job in jobs:
+    with job.to_run(client) as run:
+        my_agent(run.input)
+```
+
 An agent not written in Python takes the same steps over HTTP. With
-`Authorization: Api-Key <key>` (any key of the org with `session:write`):
+`Authorization: Api-Key <key>` (any key of the org with `session:write`, unless it is bound to another agent):
 
 1. `POST {base}/initsession` with
-   `{"agent_id": job.agent_id, "session_id": job.session_id, "current_time": <ISO-8601 now>}`
+   `{"agent_id": job.agent_id, "session_id": job.session_id, "current_time": <ISO-8601 now with a UTC offset>}`
    plus `datasetitem_id`, `experiment_id` and `checkpoint_id` from `job.payload`
    when set. The case input is `job.payload["input"]`.
 2. Run the case, reporting events to that session.
 3. `PUT {base}/updatesession` with
-   `{"session_id": job.session_id, "is_finished": true, "current_time": <ISO-8601 now>}`.
+   `{"session_id": job.session_id, "is_finished": true, "current_time": <ISO-8601 now with a UTC offset>}`.
 
 ## Releasing
 
