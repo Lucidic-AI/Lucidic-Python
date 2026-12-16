@@ -350,3 +350,49 @@ class TestCacheInvalidation:
         self._seed(prompts)
         prompts.delete("greeting")
         assert not any(k[0] == "greeting" for k in prompts._cache)
+
+
+class TestLabelScopedInvalidation:
+    """update_metadata() clears only the (prompt_name, label) entries. The
+    cache key is (prompt_name, label, checkpoint_id, session_id), so the label
+    path must match on the leading parts, not pop a 2-tuple."""
+
+    @respx.mock
+    def test_update_metadata_refetches_on_next_get(self, prompts):
+        get = respx.get(f"{_BASE}/sdk/prompts").mock(side_effect=[
+            httpx.Response(200, json={"prompt_content": "Hi", "metadata": {"temperature": 0.2}}),
+            httpx.Response(200, json={"prompt_content": "Hi", "metadata": {"temperature": 0.9}}),
+        ])
+        respx.patch(f"{_BASE}/sdk/prompts").mock(
+            return_value=httpx.Response(200, json={"metadata": {"temperature": 0.9}}))
+        assert prompts.get("support", cache_ttl=-1).metadata == {"temperature": 0.2}
+        prompts.update_metadata("support", "production", {"temperature": 0.9})
+        assert prompts.get("support", cache_ttl=-1).metadata == {"temperature": 0.9}
+        assert get.call_count == 2
+
+    def test_label_invalidation_keeps_other_labels(self, prompts):
+        prompts._cache[("support", "production", None, None)] = {"content": "a", "timestamp": 0}
+        prompts._cache[("support", "production", "ckpt", None)] = {"content": "b", "timestamp": 0}
+        prompts._cache[("support", "staging", None, None)] = {"content": "c", "timestamp": 0}
+        prompts._invalidate_cache("support", "production")
+        assert list(prompts._cache) == [("support", "staging", None, None)]
+
+
+class TestReplaceVariables:
+    @staticmethod
+    def _render(raw, variables):
+        from lucidicai.api.resources.prompt import Prompt
+        return Prompt(raw_content=raw, content=raw, metadata={}).replace_variables(variables).content
+
+    def test_fills_each_placeholder(self):
+        assert self._render("Hi {{name}}, task: {{task}}", {"name": "Sam", "task": "refund"}) == "Hi Sam, task: refund"
+
+    def test_value_containing_placeholder_is_not_refilled(self):
+        out = self._render("Hi {{name}}, task: {{task}}", {"name": "Sam {{task}}", "task": "refund"})
+        assert out == "Hi Sam {{task}}, task: refund"
+
+    def test_unknown_placeholder_left_as_is(self):
+        assert self._render("Hi {{name}} {{other}}", {"name": "Sam"}) == "Hi Sam {{other}}"
+
+    def test_non_string_values_and_regex_chars_in_keys(self):
+        assert self._render("{{n}} {{a.b}}", {"n": 3, "a.b": "x"}) == "3 x"

@@ -1,5 +1,6 @@
 """Prompt resource API operations."""
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
@@ -50,10 +51,15 @@ class Prompt:
         Returns:
             self, for method chaining.
         """
-        content = self.raw_content
-        for key, value in variables.items():
-            content = content.replace(f"{{{{{key}}}}}", str(value))
-        self.content = content
+        if not variables:
+            self.content = self.raw_content
+            return self
+        # One pass over raw_content: a value that itself contains "{{other}}"
+        # is inserted as-is instead of being filled by a later key.
+        values = {str(key): str(value) for key, value in variables.items()}
+        names = sorted(values, key=len, reverse=True)
+        pattern = re.compile(r"\{\{(" + "|".join(re.escape(n) for n in names) + r")\}\}")
+        self.content = pattern.sub(lambda m: values[m.group(1)], self.raw_content)
         return self
 
 
@@ -84,12 +90,14 @@ class PromptResource:
             label: If provided, only invalidate the specific (prompt_name, label) entry.
                    If None, invalidate all entries matching prompt_name.
         """
-        if label is not None:
-            self._cache.pop((prompt_name, label), None)
-        else:
-            keys_to_remove = [k for k in self._cache if k[0] == prompt_name]
-            for k in keys_to_remove:
-                del self._cache[k]
+        # Cache keys are (prompt_name, label, checkpoint_id, session_id), so
+        # match on the leading parts rather than popping a 2-tuple.
+        keys_to_remove = [
+            k for k in self._cache
+            if k[0] == prompt_name and (label is None or k[1] == label)
+        ]
+        for k in keys_to_remove:
+            del self._cache[k]
 
     def _is_cache_valid(self, cache_key: Tuple[Any, ...], cache_ttl: int) -> bool:
         """Check if a cached prompt is still valid.
