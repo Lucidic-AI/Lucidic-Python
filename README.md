@@ -89,6 +89,49 @@ Pass the provider names you want auto-instrumented:
 client = LucidicAI(providers=["openai", "anthropic"])
 ```
 
+## Lucidic Endpoint
+
+Lucidic Endpoint, the LLM gateway, records every call that goes through it as a Lucidic event. If you also
+instrument the same client with the SDK, each call is recorded once, by Endpoint, in your SDK session:
+
+```python
+client = LucidicAI(providers=["openai"])
+llm = openai.OpenAI(base_url="https://endpoint.lucidic.ai/t/<endpoint token>/openai/v1")
+
+with client.sessions.create(session_name="Support run"):
+    llm.chat.completions.create(model="gpt-4o-mini", messages=[...])  # one event, in this session
+```
+
+For each request to Endpoint, the SDK:
+
+- adds `X-Lucidic-Session` (the active session's id) and `X-Lucidic-Parent-Event` (the current parent event, for
+  example the `@client.event` function making the call), so Endpoint puts its event in your session under that
+  parent. Endpoint removes both headers before it forwards the call, so the provider never sees them;
+- sends no event of its own for that call.
+
+A request goes to Endpoint when its host is `endpoint.lucidic.ai`, or a host listed in `LUCIDIC_ENDPOINT_HOSTS`
+(comma separated, `host` or `host:port`, for a self-hosted Endpoint), or its path starts with `/t/lce_` (an Endpoint
+token in the base URL). Requests to any other host are left alone. The headers are added to OpenAI, Anthropic and
+Google GenAI clients, sync and async (their `httpx`, `httpx2` and `aiohttp` requests), whether or not you list the
+provider in `providers`. A header you set yourself is never replaced; if you set `X-Lucidic-Session`, the SDK adds
+no parent either. The session id must be 1 to 128 letters, digits, `.`, `_`, `:` or `-` (Endpoint's rule for the
+header); a custom `session_id` that isn't is not sent, and Endpoint groups those calls by time instead.
+
+If Endpoint doesn't record calls for your organization or token (its tracing is off), set
+`LUCIDIC_ENDPOINT_KEEP_SDK_EVENTS=true`: the SDK then keeps sending its own events for calls through Endpoint, and
+the headers are still sent.
+
+**Older SDK versions** (4.2.0 and earlier) don't know about Endpoint. With them, a provider you list in `providers`
+and also call through Endpoint is recorded twice, in two sessions, with its cost counted twice. Either:
+
+- leave that provider out of `providers` and let Endpoint record its calls, sending your session id yourself to keep
+  them in the SDK's session: `default_headers={"X-Lucidic-Session": session_id}` on the client, or per call with
+  `extra_headers`; or
+- don't send that client through Endpoint.
+
+Lucidic counts the duplicates it suspects (an SDK event and an Endpoint event for the same agent, model and token
+counts within 5 seconds) and flags Endpoint's event, but keeps both.
+
 ## Resources
 
 The `LucidicAI` instance exposes resource handlers as properties:

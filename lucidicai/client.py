@@ -232,6 +232,14 @@ class LucidicAI:
         # Store providers list
         self._providers = providers or []
 
+        # Calls through Lucidic Endpoint get this session's headers, and Endpoint's event replaces the SDK's own
+        # (telemetry/endpoint.py). Installed with or without providers: an uninstrumented client still gets the headers.
+        try:
+            from .telemetry import endpoint as _endpoint
+            _endpoint.install()
+        except Exception as e:
+            logger.debug(f"[LucidicAI] Endpoint send hook not installed: {e}")
+
         # Initialize telemetry if providers specified
         if self._providers:
             self._initialize_telemetry()
