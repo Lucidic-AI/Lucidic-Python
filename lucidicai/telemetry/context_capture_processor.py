@@ -70,7 +70,13 @@ class ContextCaptureProcessor(SpanProcessor):
             if client:
                 span.set_attribute("lucidic.client_id", client._client_id)
                 debug(f"[ContextCapture] Set client_id attribute for span {span.name}")
-            
+
+            # Let the Endpoint hook find the LLM span of a call it sends (endpoint.py)
+            from .extract import detect_is_llm_span
+            if detect_is_llm_span(span):
+                from .endpoint import note_span_start
+                note_span_start(span)
+
         except Exception as e:
             # Never fail span creation due to context capture
             verbose(f"[ContextCapture] Failed to capture context: {e}")

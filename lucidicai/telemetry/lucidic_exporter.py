@@ -23,6 +23,7 @@ from .extract import (
     _append_tool_calls,
 )
 from .utils.provider import detect_provider
+from .endpoint import is_marked as is_marked_via_endpoint
 from ..utils.logger import debug, info, warning, error, verbose, truncate_id
 
 if TYPE_CHECKING:
@@ -115,6 +116,11 @@ class LucidicSpanExporter(SpanExporter):
             verbose(f"[Telemetry] Span name: {span.name}")
 
             attributes = dict(span.attributes or {})
+
+            # Endpoint records this call itself, in this session and under this parent (endpoint.py)
+            if is_marked_via_endpoint(attributes):
+                debug(f"[Telemetry] Skipping span {span.name}: the call went through Lucidic Endpoint, which records it")
+                return
 
             # Resolve session id
             target_session_id = attributes.get('lucidic.session_id')
